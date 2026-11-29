@@ -10,6 +10,125 @@ build for production workloads. Dates use the YYYY-MM-DD form.
 
 ## Unreleased
 
+## [0.0.1-alpha.4] - 2026-11-29
+
+Fourth public alpha. Unlike `0.0.1-alpha.3` — which was dependency
+maintenance only — this one carries **one user-facing source behavior
+change**: the off-mode write path no longer corrupts remote objects
+and no longer drops the writeback. On top of that, `Cargo.lock` moved
+**119 entries** (112 version bumps + 4 new + 3 removed) across 12
+dependency-bump PRs, each one audited by source diff rather than by
+reading the upstream changelog alone.
+
+### Highlights
+
+- **#670 — off-mode append corrupted the object and the writeback was
+  lost** (#677, `src/lib.rs` / `src/writeback.rs`). Three defects
+  stacked on the same off-mode write path:
+  1. The pending write buffer was **per handle**. A fresh handle
+     started empty and the off-mode write branch grew it with
+     `Vec::resize(end, 0)`, so an append (`echo "more" >> f`)
+     fabricated a zero-filled prefix and the writeback uploaded
+     `[NULs] + data` — **corrupting the remote object**.
+  2. A read through a *different* handle could not see the bytes
+     until the async upload landed, so `write` + `cat` read back an
+     empty file.
+  3. `flush()` gated its enqueue on `cpath.exists()` — a race with
+     the disk-write pool that creates the cache file asynchronously
+     — and cleared the handle's `dirty` flag unconditionally. The
+     following `release()` requires `dirty: true`, so it skipped its
+     own enqueue and **the write was dropped entirely**.
+
+  The buffer is now **shared per path**
+  (`MntrsFs::off_mode_buffers`, a `DashMap<String, OffModeBuffer>`):
+  a write-open seeds it from the backend, so an append keeps the bytes
+  the file already has; the read path serves it while it holds bytes
+  the backend does not have yet; the writeback worker drops the entry
+  once the upload carrying exactly those bytes landed, and re-uploads
+  the current content when the buffer moved on while the upload was
+  in flight; `flush()` only clears `dirty` once the bytes are
+  accounted for, so `release()` retries the enqueue instead of losing
+  the write. A gap between the buffer end and the write offset is now
+  backfilled from the backend instead of zero-filled, and a failed
+  backfill rejects the write rather than corrupting the object.
+
+  Also fixes `--vfs-buffer-size=0` reaching opendal as `.chunk(0)`:
+  opendal stores `Some(0)`, truncates every chunk to zero bytes and
+  spins forever, so the upload never completes — and since the future
+  never yields, even the 120 s timeout cannot fire, leaving the
+  writeback worker **stalled with its permit held**. `0` now means
+  "keep opendal's default chunk".
+
+  Regression: `tests/issue_670_off_mode.rs` (6 cases — append, append
+  to a pre-existing backend object, read-after-write, flush+release,
+  release-only, and a disk-mode control), wired into the Linux and
+  Windows CI.
+
+### Build
+
+- Bump package version `0.0.1-alpha.3` → `0.0.1-alpha.4` in both
+  `Cargo.toml` and `csi/mntrs-csi/Cargo.toml`.
+- Regenerate `Cargo.lock` for the new version stamp.
+- `csi/Dockerfile` builder image Rust `1.91` → `1.99` (#664) — the
+  `Atomic*::try_update` API used by `src/mem_limiter.rs` and
+  `src/metrics.rs` only stabilized in Rust 1.95, so the 1.91 builder
+  aborted with `E0658` and the CSI image could not be published.
+- CI probes the FUSE runtime package name instead of hard-coding
+  `libfuse3-3` (#665) — `ubuntu-latest` is now Ubuntu 26.04, where the
+  package is named `libfuse3-4`.
+- The Windows bench regression baseline is seeded and tracked **per
+  bench event type** (#688 / #687) — a `pull_request` runner runs up
+  to 40% faster than `push`/`schedule`, so a single absolute-time
+  baseline held neither.
+
+### Dependency maintenance
+
+12 PRs, `Cargo.lock` only: #667, #674, #676, #679, #682, #684, #686,
+#689, #691, #693, #695, #697.
+
+- **9 upstream bug fixes**: `hickory-net` (QoS self-wakeup
+  off-by-one), `h2` (HPACK sensitive-header index side channel),
+  `hyper` (chunked-trailer bare-LF request smuggling), `hickory-proto`,
+  `reqsign-aws-core`, `reqsign-aws-v4`, `reqsign-google`,
+  `toml_parser` (key-nesting depth DoS), `find-msvc-tools` (null-BSTR
+  undefined behavior).
+- **3 behavior changes**:
+  - `reqsign-aws-core` 3.4.0 resolves the AWS credential chain as
+    `env → role chain → profile → sso → fallback`. A selected profile
+    that sets `role_arn` now expands into an STS AssumeRole chain,
+    so **the IAM identity in use can change** — previously such a
+    profile was silently skipped.
+  - `hickory-resolver` 0.26.4 changed the DNS query strategy behind
+    every outbound HTTP request (mntrs's `reqwest` uses
+    `hickory-dns`): the new `diversify_batch` spreads the servers of
+    a parallel batch across TLS providers and address families, and
+    **`ServFail` is no longer a terminal error** — it now falls
+    through to the next server.
+  - `reqsign-aws-v4` 3.5.0 decides the S3 Express session token by
+    *signing service* instead of guessing from the authority
+    hostname. **Byte-for-byte identical for mntrs** — all three
+    `opendal-service-s3` signers were checked individually.
+- **Two major versions coexist**: `jiff` 0.2.46 + 1.0.3 and the four
+  other jiff-family packages, pulled in by `reqsign-core` 3.3.4
+  raising its jiff requirement to `"1.0.1"`.
+- **OSV**: a full scan of the registry tree leaves one live advisory,
+  `RUSTSEC-2023-0071` (`rsa`, Marvin Attack). It is pinned by
+  `reqsign-core`'s `rsa ^0.9.2` requirement and reachable only
+  through azblob client-certificate authentication.
+
+### Known issues
+
+- **#680** — `writeback::PENDING_COUNT` is a process-global counter,
+  so the integration tests pollute each other when run in parallel.
+  The #670 fix above rewrote the off-mode buffering but did not
+  address this counter.
+- **#651 / #652** — `matchit` and `generic-array` remain pinned by
+  upstream (`axum 0.8.9` requires `matchit =0.8.4`; `crypto-common
+  0.1.7` requires `generic-array =0.14.7`). Unchanged since alpha.3;
+  no action available until those upstream constraints loosen.
+- **#473** — writes succeed but newly created files stay invisible to
+  `readdir` on `memory://` under macOS. Untouched since alpha.3.
+
 ## [0.0.1-alpha.3] - 2026-10-26
 
 Third public alpha. No behavior changes since `0.0.1-alpha.2` — the
