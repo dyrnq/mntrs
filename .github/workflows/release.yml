@@ -6,7 +6,7 @@ name: Release
 #   * Dropped x86_64-pc-windows-gnu from the matrix (mntrs's existing
 #     ci-windows.yml / bench-windows.yml only run MSVC; v0.0.1-alpha.x
 #     ships MSVC only, GNU can be a follow-up)
-#   * Dropped x86_64-apple-darwin from the matrix (GHA macos-14 runners
+#   * Dropped x86_64-apple-darwin from the matrix (GHA macOS runners
 #     are Apple Silicon; cross-compiling to x86_64 trips fuser 0.18's
 #     pkg-config step with no target sysroot. v0.0.1-alpha.x ships
 #     aarch64-apple-darwin only — covers ~99% of 2026 macOS install
@@ -60,7 +60,7 @@ jobs:
             target: armv7-unknown-linux-musleabihf
             cross: true
           # macOS (native, no cross)
-          # NOTE: only aarch64-apple-darwin — GHA `macos-14` runners are
+          # NOTE: only aarch64-apple-darwin — GHA macOS runners are
           # Apple Silicon, and `cargo build --target x86_64-apple-darwin`
           # is cross-compilation. fuser 0.18's build.rs invokes
           # pkg-config which has no target sysroot on the cross path
@@ -69,7 +69,19 @@ jobs:
           # Apple Silicon covers ~99% of macOS install base in 2026;
           # Intel Mac users build from source (Cargo.toml rust 1.91+).
           # Re-add with osxcross in v0.0.1-alpha.2 if requested.
-          - os: macos-14
+          #
+          # `macos-latest` (= macOS 26 arm64), NOT `macos-14`: the
+          # macOS 14 runner images have been retired, so GitHub now
+          # resolves `macos-14` to the unsupported configuration
+          # `macos-14-arm64-us-default`. The job then dies at runner
+          # allocation with "The configuration 'macos-14-arm64-us-default'
+          # is not supported" (release run 46253242871), which skips
+          # the `release` job entirely and leaves the tag published
+          # with zero assets. `macos-latest` is also what ci-macos.yml
+          # already runs — same brew + cargo steps, currently green.
+          # `macos-15` (also arm64) is the pinned alternative if
+          # macos-latest drift ever becomes a problem.
+          - os: macos-latest
             target: aarch64-apple-darwin
             cross: false
           # Windows MSVC only (per v0.0.1-alpha.x scope)
