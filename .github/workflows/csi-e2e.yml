@@ -152,7 +152,9 @@ jobs:
 
   csi-e2e-hdfs:
     name: csi-e2e (HDFS)
-    runs-on: ubuntu-latest
+    # Pinned to ubuntu-24.04 on purpose — see the note on
+    # csi-e2e-hdfs-kerberos below.
+    runs-on: ubuntu-24.04
 
     env:
       IMAGE: ghcr.io/${{ github.repository_owner }}/mntrs-csi:ci-test-e2e-hdfs-${{ github.sha }}
@@ -236,7 +238,24 @@ jobs:
 
   csi-e2e-hdfs-kerberos:
     name: csi-e2e (HDFS Kerberos)
-    runs-on: ubuntu-latest
+    # Pinned to ubuntu-24.04 on purpose.
+    #
+    # The HDFS fixture runs the dyrnq/hdfs image as a Kubernetes pod.
+    # Since 2026-11-08 the NameNode never comes up on the ubuntu-latest
+    # runner image: both the `hdfs namenode -format` and the
+    # `hdfs dfsadmin -report` child processes sit at ~100% CPU and the
+    # JVM never starts, so the readiness loop always exhausts its
+    # attempts. The green/red boundary lines up with the runner image
+    # bump (ubuntu26/20261012.163 -> ubuntu26/20261101.186); every
+    # docker-based HDFS fixture (csi-integration, csi-test, mount-tests)
+    # is still green on that same image, so only the pod-based fixture
+    # is affected.
+    #
+    # This is a temporary pin to unblock the release while the root
+    # cause is tracked — the diagnostic PR #702 captures the container
+    # internals. The S3/MinIO job below stays on ubuntu-latest since it
+    # never hits the pod fixture.
+    runs-on: ubuntu-24.04
 
     env:
       IMAGE: ghcr.io/${{ github.repository_owner }}/mntrs-csi:ci-test-e2e-hdfs-krb-${{ github.sha }}
