@@ -99,23 +99,85 @@ dump_hdfs_pod_internals() {
             echo "reverse_podip_ms=$(( (e-s)/1000000 ))"
             echo "--- listening sockets ---"
             (ss -ltn 2>/dev/null || netstat -ltn 2>/dev/null || cat /proc/net/tcp) | head -20
-            echo "--- java thread dump of the format JVM ---"
-            jc="${JAVA_HOME:-/usr/lib/jvm/current-java}/bin/jcmd"
-            [ -x "$jc" ] || jc=jcmd
+            echo "--- java / JAVA_HOME sanity ---"
+            echo "JAVA_HOME=${JAVA_HOME:-<unset>}"
+            echo "USER=${USER:-<unset>}"
+            echo "EUID=$(id -u)"
+            ls -l /usr/lib/jvm/ 2>&1
+            echo "current-java -> $(readlink -f /usr/lib/jvm/current-java 2>&1)"
+            command -v java 2>&1
+            java -version 2>&1 | head -3
+
+            # Detail of the processes that are stuck. The NameNode format
+            # and the DataNode readiness probe both show up as
+            # "gosu hdfs /opt/hadoop/bin/hdfs ..." pinned at ~100% CPU
+            # with no java child — i.e. they never reach the JVM. The
+            # exe/argv split below says which layer they are stuck in.
+            echo "--- stuck process detail ---"
             for p in /proc/[0-9]*; do
-                exe=$(readlink -f "$p/exe" 2>/dev/null)
-                case "$exe" in
-                    *java*) ;;
-                    *) continue ;;
-                esac
                 cmd=$(tr "\0" " " < "$p/cmdline" 2>/dev/null)
                 case "$cmd" in
-                    *format*)
-                        echo "## pid ${p#/proc/} cmd: $cmd"
-                        "$jc" "${p#/proc/}" Thread.print 2>&1 | head -80
-                        ;;
+                    *format*|*dfsadmin*) ;;
+                    *) continue ;;
+                esac
+                echo "== pid ${p#/proc/}"
+                echo "   exe      : $(readlink -f "$p/exe" 2>&1)"
+                echo "   argv     :"
+                tr "\0" "\n" < "$p/cmdline" 2>/dev/null | sed "s/^/      /"
+                echo "   wchan    : $(cat "$p/wchan" 2>&1)"
+                grep -E "^State|^PPid|^Threads" "$p/status" 2>&1 | sed "s/^/   /"
+                echo "   children : $(cat "$p/task/"*/children 2>/dev/null | tr "\n" " ")"
+                echo "   fds      :"
+                ls -l "$p/fd" 2>&1 | head -12 | sed "s/^/      /"
+            done
+
+            # The NameNode is launched by the s6 longrun as
+            #   gosu hdfs /opt/hadoop/bin/hdfs namenode -format ...
+            # while the CI readiness probe runs
+            #   su - hdfs -c "/opt/hadoop/bin/hdfs dfsadmin -report"
+            # The second one works (it reaches the JVM and fails with a
+            # ConnectException), the first one spins. gosu preserves the
+            # environment verbatim, su resets it — so diff the two.
+            echo "--- env diff: gosu service env vs su - env ---"
+            svc_pid=""
+            for p in /proc/[0-9]*; do
+                cmd=$(tr "\0" " " < "$p/cmdline" 2>/dev/null)
+                case "$cmd" in
+                    *"./run namenode"*) svc_pid="${p#/proc/}" ;;
                 esac
             done
+            echo "s6 namenode service pid: ${svc_pid:-<not found>}"
+            if [ -n "$svc_pid" ]; then
+                tr "\0" "\n" < "/proc/$svc_pid/environ" 2>/dev/null | sort > /tmp/env_gosu.txt
+            else
+                : > /tmp/env_gosu.txt
+            fi
+            su - hdfs -c "env" 2>/dev/null | sort > /tmp/env_su.txt
+            echo "== only in the gosu/service env =="
+            comm -23 /tmp/env_gosu.txt /tmp/env_su.txt
+            echo "== only in the su - env =="
+            comm -13 /tmp/env_gosu.txt /tmp/env_su.txt
+
+            # Run the failing startup path under "bash -x" and let it hit
+            # the 15s timeout, so the trace shows the exact line that
+            # spins. "hdfs version" is used on purpose: it walks the
+            # same startup path as "namenode -format" (bin/hdfs ->
+            # hdfs-config.sh -> hadoop-env.sh -> classpath assembly ->
+            # exec java) but touches no data directory.
+            # Must go through gosu (not a bare call) to reproduce the
+            # real invocation: as root the hdfs script takes the
+            # hadoop_need_reexec path instead and never reaches the
+            # same code.
+            echo "--- trace A: gosu + full env (the failing invocation) ---"
+            timeout 15 gosu hdfs /bin/bash -x \
+                /opt/hadoop/bin/hdfs version 2>&1 | tail -40
+            echo "--- trace B: su - (the variant that reaches the JVM) ---"
+            timeout 15 su - hdfs -c \
+                "/opt/hadoop/bin/hdfs version" 2>&1 | tail -20
+            echo "--- trace C: gosu + empty env ---"
+            timeout 15 gosu hdfs /usr/bin/env -i \
+                PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+                /opt/hadoop/bin/hdfs version 2>&1 | tail -20
         ' 2>&1 || true
 }
 
