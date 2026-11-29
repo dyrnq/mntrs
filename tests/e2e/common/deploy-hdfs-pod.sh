@@ -41,6 +41,84 @@ if [[ -n "${__DEPLOY_HDFS_POD_LOADED:-}" ]]; then
 fi
 __DEPLOY_HDFS_POD_LOADED=1
 
+# dump_hdfs_pod_internals <kubeconfig> <namespace>
+#
+# Collect the HDFS container's internal state after the readiness loop
+# fails. `kubectl logs hdfs` only shows the s6 longrun banners — the
+# `hdfs namenode -format` output lands in the per-daemon log file under
+# /opt/hadoop/logs, and the resolver configuration decides whether the
+# NameNode's startup-time name resolution can complete at all. Without
+# these, a "NameNode never came up" failure is completely opaque.
+#
+# Best-effort throughout: the whole block must never turn a diagnostic
+# into a second failure.
+dump_hdfs_pod_internals() {
+    local kubeconfig="${1:-/tmp/kubeconfig}"
+    local namespace="${2:-csi-mntrs}"
+
+    local pod_ip
+    pod_ip=$(kubectl --kubeconfig "$kubeconfig" -n "$namespace" get pod hdfs \
+        -o jsonpath='{.status.podIP}' 2>/dev/null || true)
+
+    echo
+    echo "=== HDFS pod internals ==="
+    # The remote script is single-quoted, so it must stay free of
+    # single quotes — the values it needs arrive via env.
+    kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec hdfs --request-timeout=30s -- \
+        env POD_IP="$pod_ip" bash -c '
+            echo "--- hostname / addresses ---"
+            hostname 2>&1
+            hostname -i 2>&1
+            echo "--- process table ---"
+            ps -ef 2>&1 | head -40
+            echo "--- cmdlines (raw /proc) ---"
+            for p in /proc/[0-9]*; do
+                [ -r "$p/cmdline" ] || continue
+                printf "%s " "${p#/proc/}"
+                tr "\0" " " < "$p/cmdline" 2>/dev/null
+                echo
+            done | head -40
+            echo "--- /opt/hadoop/logs ---"
+            ls -la /opt/hadoop/logs/ 2>&1
+            echo "--- namenode per-daemon log tail ---"
+            for f in /opt/hadoop/logs/*namenode*; do
+                [ -f "$f" ] || continue
+                echo "## $f"
+                tail -60 "$f"
+            done
+            echo "--- shared hadoop.log tail ---"
+            tail -60 /opt/hadoop/logs/hadoop.log 2>&1
+            echo "--- resolver config ---"
+            echo "# /etc/resolv.conf"; cat /etc/resolv.conf 2>&1
+            echo "# /etc/nsswitch.conf"; cat /etc/nsswitch.conf 2>&1
+            echo "# /etc/hosts"; cat /etc/hosts 2>&1
+            echo "--- lookup timings ---"
+            s=$(date +%s%N); getent hosts hdfs 2>&1; e=$(date +%s%N)
+            echo "forward_hdfs_ms=$(( (e-s)/1000000 ))"
+            s=$(date +%s%N); getent hosts "$POD_IP" 2>&1; e=$(date +%s%N)
+            echo "reverse_podip_ms=$(( (e-s)/1000000 ))"
+            echo "--- listening sockets ---"
+            (ss -ltn 2>/dev/null || netstat -ltn 2>/dev/null || cat /proc/net/tcp) | head -20
+            echo "--- java thread dump of the format JVM ---"
+            jc="${JAVA_HOME:-/usr/lib/jvm/current-java}/bin/jcmd"
+            [ -x "$jc" ] || jc=jcmd
+            for p in /proc/[0-9]*; do
+                exe=$(readlink -f "$p/exe" 2>/dev/null)
+                case "$exe" in
+                    *java*) ;;
+                    *) continue ;;
+                esac
+                cmd=$(tr "\0" " " < "$p/cmdline" 2>/dev/null)
+                case "$cmd" in
+                    *format*)
+                        echo "## pid ${p#/proc/} cmd: $cmd"
+                        "$jc" "${p#/proc/}" Thread.print 2>&1 | head -80
+                        ;;
+                esac
+            done
+        ' 2>&1 || true
+}
+
 deploy_hdfs_pod() {
     local mode="${1:-simple}"            # simple | kerberos
     local namespace="${2:-csi-mntrs}"
@@ -137,6 +215,7 @@ deploy_hdfs_pod() {
             echo "::error::HDFS not ready after $attempts attempts"
             "${report_cmd[@]}" 2>&1 | head -20
             kubectl --kubeconfig "$kubeconfig" -n "$namespace" logs hdfs 2>&1 | tail -"$fail_tail"
+            dump_hdfs_pod_internals "$kubeconfig" "$namespace"
             return 1
         fi
         sleep 3
