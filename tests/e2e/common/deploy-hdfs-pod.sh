@@ -168,16 +168,39 @@ dump_hdfs_pod_internals() {
             # real invocation: as root the hdfs script takes the
             # hadoop_need_reexec path instead and never reaches the
             # same code.
+            # Run the failing startup path under "bash -x" and let it hit
+            # the timeout, so the trace shows the exact line that
+            # spins. "hdfs version" is used on purpose: it walks the
+            # same startup path as "namenode -format" (bin/hdfs ->
+            # hdfs-config.sh -> hadoop-env.sh -> classpath assembly ->
+            # exec java) but touches no data directory.
+            # Must go through gosu (not a bare call) to reproduce the
+            # real invocation: as root the hdfs script takes the
+            # hadoop_need_reexec path instead and never reaches the
+            # same code.
+            #
+            # The `head -c` byte cap is load-bearing, not cosmetic. The
+            # process being diagnosed spins at 100% CPU and never exits,
+            # so it holds the stdout pipe open forever and a plain
+            # `tail` would block on it — the diagnostic then hung the
+            # whole CI job for 40+ minutes and the job log was never
+            # uploaded, so there was nothing left to read. Piping
+            # through `head -c` caps the trace AND closes the pipe
+            # early, which makes the spinning writer die of EPIPE; the
+            # pipeline then finishes and the job can report its result.
             echo "--- trace A: gosu + full env (the failing invocation) ---"
-            timeout 15 gosu hdfs /bin/bash -x \
-                /opt/hadoop/bin/hdfs version 2>&1 | tail -40
+            timeout -k 5 25 gosu hdfs /bin/bash -x \
+                /opt/hadoop/bin/hdfs version 2>&1 </dev/null \
+                | head -c 2000000 | tee /tmp/traceA.log | tail -40
             echo "--- trace B: su - (the variant that reaches the JVM) ---"
-            timeout 15 su - hdfs -c \
-                "/opt/hadoop/bin/hdfs version" 2>&1 | tail -20
+            timeout -k 5 25 su - hdfs -c \
+                "/opt/hadoop/bin/hdfs version" 2>&1 </dev/null \
+                | head -c 2000000 | tee /tmp/traceB.log | tail -20
             echo "--- trace C: gosu + empty env ---"
-            timeout 15 gosu hdfs /usr/bin/env -i \
+            timeout -k 5 25 gosu hdfs /usr/bin/env -i \
                 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-                /opt/hadoop/bin/hdfs version 2>&1 | tail -20
+                /opt/hadoop/bin/hdfs version 2>&1 </dev/null \
+                | head -c 2000000 | tee /tmp/traceC.log | tail -20
         ' 2>&1 || true
 }
 
