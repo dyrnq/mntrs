@@ -152,9 +152,7 @@ jobs:
 
   csi-e2e-hdfs:
     name: csi-e2e (HDFS)
-    # Pinned to ubuntu-24.04 on purpose — see the note on
-    # csi-e2e-hdfs-kerberos below.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
 
     env:
       IMAGE: ghcr.io/${{ github.repository_owner }}/mntrs-csi:ci-test-e2e-hdfs-${{ github.sha }}
@@ -238,24 +236,33 @@ jobs:
 
   csi-e2e-hdfs-kerberos:
     name: csi-e2e (HDFS Kerberos)
-    # Pinned to ubuntu-24.04 on purpose.
-    #
     # The HDFS fixture runs the dyrnq/hdfs image as a Kubernetes pod.
-    # Since 2026-11-08 the NameNode never comes up on the ubuntu-latest
-    # runner image: both the `hdfs namenode -format` and the
-    # `hdfs dfsadmin -report` child processes sit at ~100% CPU and the
-    # JVM never starts, so the readiness loop always exhausts its
-    # attempts. The green/red boundary lines up with the runner image
-    # bump (ubuntu26/20261012.163 -> ubuntu26/20261101.186); every
-    # docker-based HDFS fixture (csi-integration, csi-test, mount-tests)
-    # is still green on that same image, so only the pod-based fixture
-    # is affected.
+    # It used to be pinned to ubuntu-24.04 because on the ubuntu-latest
+    # runner image (Ubuntu 26.04, kernel 7.0.0-1019) the NameNode never
+    # came up: the pod's "gosu hdfs /opt/hadoop/bin/hdfs namenode -format"
+    # and "gosu hdfs /opt/hadoop/bin/hdfs dfsadmin -report" children
+    # spun at 100% CPU with
+    # the JVM never started, so the readiness loop always exhausted its
+    # attempts.
     #
-    # This is a temporary pin to unblock the release while the root
-    # cause is tracked — the diagnostic PR #702 captures the container
-    # internals. The S3/MinIO job below stays on ubuntu-latest since it
-    # never hits the pod fixture.
-    runs-on: ubuntu-24.04
+    # Root cause: kernels from 7.0.0-41 on stack the containerd AppArmor
+    # profile on top of the inherited one (CVE-2026-90231). The stacked
+    # label silently drops a signal sent between two threads of the
+    # same process, and gosu drops privileges with
+    # syscall.AllThreadsSyscall — it signals every sibling thread and
+    # spins until they answer. The signal never arrives, so gosu never
+    # reaches its execve and the Hadoop command is never started.
+    #
+    # The green/red boundary lined up with the runner image bump
+    # (ubuntu26/20261012.163 -> ubuntu26/20261101.186) because that is
+    # where the kernel picked the AppArmor change up. Every docker-based
+    # HDFS fixture (csi-integration, csi-test, mount-tests) stayed green
+    # on the same image because docker applies its own, non-stacked
+    # label — only the pod-based fixture was affected.
+    #
+    # The fix is in the pod manifest (appArmorProfile: Unconfined), so
+    # these jobs can go back to ubuntu-latest.
+    runs-on: ubuntu-latest
 
     env:
       IMAGE: ghcr.io/${{ github.repository_owner }}/mntrs-csi:ci-test-e2e-hdfs-krb-${{ github.sha }}

@@ -47,6 +47,15 @@ spec:
   hostNetwork: true
   dnsPolicy: ClusterFirstWithHostNet
   hostname: hdfs
+  # See hdfs-pod.yaml for the full rationale: Ubuntu 26.04 kernels
+  # from 7.0.0-41 stack the containerd AppArmor profile, which
+  # silently drops the thread-to-thread signals gosu uses to drop
+  # privileges — gosu then spins forever and never execs the Hadoop
+  # command. hostNetwork does not change the AppArmor label, so the
+  # kerberos pod needs the same opt-out.
+  securityContext:
+    appArmorProfile:
+      type: Unconfined
   hostAliases:
     - ip: ${NODE_IP}
       hostnames: ['${NODE_NAME}', hdfs]

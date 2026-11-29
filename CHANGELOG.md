@@ -10,6 +10,21 @@ build for production workloads. Dates use the YYYY-MM-DD form.
 
 ## Unreleased
 
+### Fixed
+
+- **#700 — the `csi-e2e` HDFS fixture failed on every runner image from
+  2026-11-08 on.** The `dyrnq/hdfs` pod never brought up its NameNode:
+  the container's `gosu hdfs /opt/hadoop/bin/hdfs ...` children spun at
+  100% CPU with the JVM never started, so the readiness loop exhausted
+  all 30 attempts with `Connection refused` on `hdfs:8020`. Ubuntu 26.04
+  kernels from 7.0.0-41 on stack the containerd AppArmor profile on top
+  of the inherited one (CVE-2026-90231), and the stacked label silently
+  drops a signal sent between two threads of the same process — which
+  is exactly what `gosu`'s `syscall.AllThreadsSyscall` privilege drop
+  relies on. Both HDFS pod manifests now set
+  `appArmorProfile: Unconfined`, and the temporary `ubuntu-24.04`
+  runner pin is gone: both jobs run on `ubuntu-latest` again.
+
 ## [0.0.1-alpha.4] - 2026-11-29
 
 Fourth public alpha. Unlike `0.0.1-alpha.3` — which was dependency
