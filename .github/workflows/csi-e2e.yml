@@ -381,7 +381,11 @@ jobs:
       - name: Deploy HDFS Pod (diagnostic)
         run: |
           . tests/e2e/common/deploy-hdfs-pod.sh
-          deploy_hdfs_pod simple csi-mntrs /tmp/kubeconfig
+          # 3 readiness attempts, not 30: the failure is already known
+          # to be permanent on this runner image, and every attempt
+          # costs a full dfsadmin round trip. The diagnostic dump that
+          # follows is what carries the information.
+          deploy_hdfs_pod simple csi-mntrs /tmp/kubeconfig "" 120 3 30
 
       - name: Cleanup
         if: always()

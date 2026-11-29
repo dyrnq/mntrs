@@ -52,6 +52,23 @@ __DEPLOY_HDFS_POD_LOADED=1
 #
 # Best-effort throughout: the whole block must never turn a diagnostic
 # into a second failure.
+#
+# TWO independent bounds, because the container runs processes that spin
+# at ~100% CPU and never exit:
+#
+#   1. runner-side `timeout` around `kubectl exec`. The in-container
+#      timeout can only kill the direct child (bash); a container-side
+#      grandchild (the JVM) survives it and keeps the exec stdout pipe
+#      open, so `kubectl exec` would never return and the whole CI job
+#      would hang until GitHub's 6h timeout. Killing kubectl on the
+#      runner side closes the pipe for good. The output is captured to
+#      a file first so whatever arrived before the kill is still read.
+#   2. in-container `timeout` around the remote script, so the remote
+#      work also stops on its own.
+#
+# Every individual command inside the remote script is bounded too: one
+# wedged command (a `getent` against a broken resolver, a `java -version`
+# stuck on entropy) would otherwise block the whole remote script.
 dump_hdfs_pod_internals() {
     local kubeconfig="${1:-/tmp/kubeconfig}"
     local namespace="${2:-csi-mntrs}"
@@ -64,56 +81,37 @@ dump_hdfs_pod_internals() {
     echo "=== HDFS pod internals ==="
     # The remote script is single-quoted, so it must stay free of
     # single quotes — the values it needs arrive via env.
-    #
-    # `timeout` runs INSIDE the container and bounds the remote script.
-    # Without it the dump can wedge on any single command inside the
-    # container (a hung `java -version`, a `getent` that never returns,
-    # the spinning process this diagnostic is chasing) and the whole CI
-    # job then hangs until GitHub's 6h timeout - which is exactly what
-    # happened to the first version of this diagnostic.
-    kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec hdfs --request-timeout=30s -- \
-        env POD_IP="$pod_ip" timeout -k 10 600 bash -c '
+    local dump_out=/tmp/hdfs-dump.txt
+    timeout -k 10 420 kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec hdfs -- \
+        env POD_IP="$pod_ip" timeout -k 10 360 bash -c '
             echo "--- hostname / addresses ---"
             hostname 2>&1
             hostname -i 2>&1
-            echo "--- process table ---"
-            ps -ef 2>&1 | head -40
-            echo "--- cmdlines (raw /proc) ---"
+            echo "--- /etc/hosts ---"
+            cat /etc/hosts 2>&1
+            echo "--- /etc/resolv.conf ---"
+            cat /etc/resolv.conf 2>&1
+            echo "--- /etc/nsswitch.conf ---"
+            cat /etc/nsswitch.conf 2>&1
+            echo "--- resolver timings ---"
+            s=$(date +%s%N); timeout -k 2 10 getent hosts hdfs 2>&1; e=$(date +%s%N)
+            echo "getent_hdfs_ms=$(( (e-s)/1000000 ))"
+            s=$(date +%s%N); timeout -k 2 10 getent ahosts hdfs 2>&1 | head -6; e=$(date +%s%N)
+            echo "ahosts_hdfs_ms=$(( (e-s)/1000000 ))"
+            s=$(date +%s%N); timeout -k 2 10 getent hosts "$POD_IP" 2>&1; e=$(date +%s%N)
+            echo "getent_podip_ms=$(( (e-s)/1000000 ))"
+
+            # Process table with CPU time. /proc/<pid>/stat field 14/15 are
+            # utime/stime in clock ticks — the direct measurement of the
+            # "stuck at 100% CPU" symptom and of WHICH process burns it.
+            echo "--- process table (stat / cmdline / wchan) ---"
             for p in /proc/[0-9]*; do
-                [ -r "$p/cmdline" ] || continue
-                printf "%s " "${p#/proc/}"
-                tr "\0" " " < "$p/cmdline" 2>/dev/null
-                echo
-            done | head -40
-            echo "--- /opt/hadoop/logs ---"
-            ls -la /opt/hadoop/logs/ 2>&1
-            echo "--- namenode per-daemon log tail ---"
-            for f in /opt/hadoop/logs/*namenode*; do
-                [ -f "$f" ] || continue
-                echo "## $f"
-                tail -60 "$f"
+                [ -r "$p/stat" ] || continue
+                pid=${p#/proc/}
+                echo "STAT $pid :: $(cat $p/stat 2>/dev/null | cut -c1-260)"
+                echo "CMD  $pid :: $(tr "\0" " " < $p/cmdline 2>/dev/null | cut -c1-200)"
+                echo "WCH  $pid :: $(cat $p/wchan 2>/dev/null)"
             done
-            echo "--- shared hadoop.log tail ---"
-            tail -60 /opt/hadoop/logs/hadoop.log 2>&1
-            echo "--- resolver config ---"
-            echo "# /etc/resolv.conf"; cat /etc/resolv.conf 2>&1
-            echo "# /etc/nsswitch.conf"; cat /etc/nsswitch.conf 2>&1
-            echo "# /etc/hosts"; cat /etc/hosts 2>&1
-            echo "--- lookup timings ---"
-            s=$(date +%s%N); getent hosts hdfs 2>&1; e=$(date +%s%N)
-            echo "forward_hdfs_ms=$(( (e-s)/1000000 ))"
-            s=$(date +%s%N); getent hosts "$POD_IP" 2>&1; e=$(date +%s%N)
-            echo "reverse_podip_ms=$(( (e-s)/1000000 ))"
-            echo "--- listening sockets ---"
-            (ss -ltn 2>/dev/null || netstat -ltn 2>/dev/null || cat /proc/net/tcp) | head -20
-            echo "--- java / JAVA_HOME sanity ---"
-            echo "JAVA_HOME=${JAVA_HOME:-<unset>}"
-            echo "USER=${USER:-<unset>}"
-            echo "EUID=$(id -u)"
-            ls -l /usr/lib/jvm/ 2>&1
-            echo "current-java -> $(readlink -f /usr/lib/jvm/current-java 2>&1)"
-            command -v java 2>&1
-            java -version 2>&1 | head -3
 
             # Detail of the processes that are stuck. The NameNode format
             # and the DataNode readiness probe both show up as
@@ -124,7 +122,7 @@ dump_hdfs_pod_internals() {
             for p in /proc/[0-9]*; do
                 cmd=$(tr "\0" " " < "$p/cmdline" 2>/dev/null)
                 case "$cmd" in
-                    *format*|*dfsadmin*) ;;
+                    *format*|*dfsadmin*|*namenode*) ;;
                     *) continue ;;
                 esac
                 echo "== pid ${p#/proc/}"
@@ -137,6 +135,33 @@ dump_hdfs_pod_internals() {
                 echo "   fds      :"
                 ls -l "$p/fd" 2>&1 | head -12 | sed "s/^/      /"
             done
+
+            # Did the format get anywhere? `current/` + VERSION + the
+            # fsimage in the name dir is the difference between "the
+            # shell never reached the JVM" and "the JVM started and
+            # died inside NameNode.format()".
+            echo "--- name dir (did the format create anything?) ---"
+            ls -la /var/lib/hadoop/namenode/ 2>&1
+            echo "--- /opt/hadoop/logs ---"
+            ls -la /opt/hadoop/logs/ 2>&1
+            echo "--- namenode per-daemon log tail ---"
+            for f in /opt/hadoop/logs/*namenode*; do
+                [ -f "$f" ] || continue
+                echo "## $f"
+                tail -60 "$f"
+            done
+            echo "--- shared hadoop.log tail ---"
+            tail -60 /opt/hadoop/logs/hadoop.log 2>&1
+
+            echo "--- java / JAVA_HOME sanity ---"
+            echo "JAVA_HOME=${JAVA_HOME:-<unset>}"
+            echo "USER=${USER:-<unset>}"
+            echo "EUID=$(id -u)"
+            ls -l /usr/lib/jvm/ 2>&1
+            echo "current-java -> $(readlink -f /usr/lib/jvm/current-java 2>&1)"
+            command -v java 2>&1
+            timeout -k 5 20 java -version 2>&1 | head -3
+            echo "java_version_rc=$?"
 
             # The NameNode is launched by the s6 longrun as
             #   gosu hdfs /opt/hadoop/bin/hdfs namenode -format ...
@@ -159,21 +184,35 @@ dump_hdfs_pod_internals() {
             else
                 : > /tmp/env_gosu.txt
             fi
-            su - hdfs -c "env" 2>/dev/null | sort > /tmp/env_su.txt
+            timeout -k 5 20 su - hdfs -c "env" 2>/dev/null | sort > /tmp/env_su.txt
             echo "== only in the gosu/service env =="
             comm -23 /tmp/env_gosu.txt /tmp/env_su.txt
             echo "== only in the su - env =="
             comm -13 /tmp/env_gosu.txt /tmp/env_su.txt
 
-            # Run the failing startup path under "bash -x" so the trace
-            # shows the exact line that spins. "hdfs version" is used on
-            # purpose: it walks the same startup path as "namenode
-            # -format" (bin/hdfs -> hdfs-config.sh -> hadoop-env.sh ->
-            # classpath assembly -> exec java) but touches no data
-            # directory. Must go through gosu (not a bare call) to
-            # reproduce the real invocation: as root the hdfs script
-            # takes the hadoop_need_reexec path instead and never
-            # reaches the same code.
+            # A/B: same command, two environments. The readiness loop of
+            # the container uses the -fs form (hdfs-common.sh
+            # hdfs_wait_for_namenode); the CI probe uses the plain form.
+            # If gosu hangs where su works, the environment is the
+            # difference; if both hang, it is the network/pod.
+            echo "--- A/B: gosu vs su - on the same command ---"
+            ( ulimit -f 2048; timeout -k 5 40 gosu hdfs /opt/hadoop/bin/hdfs dfsadmin \
+                -fs "hdfs://hdfs:8020" -report </dev/null > /tmp/ab_gosu_fs.log 2>&1 ) || true
+            echo "== gosu -fs =="
+            tail -8 /tmp/ab_gosu_fs.log 2>&1
+            ( ulimit -f 2048; timeout -k 5 40 su - hdfs -c \
+                "/opt/hadoop/bin/hdfs dfsadmin -fs hdfs://hdfs:8020 -report" \
+                </dev/null > /tmp/ab_su_fs.log 2>&1 ) || true
+            echo "== su - -fs =="
+            tail -8 /tmp/ab_su_fs.log 2>&1
+
+            # Run the FAILING startup path under "bash -x" so the trace
+            # shows the exact line that spins. The command must be the
+            # real one: "hdfs version" walks a DIFFERENT path than
+            # "namenode -format" (version -> hadoop_java_exec, namenode
+            # -> hadoop_daemon_handler), so a version trace says nothing
+            # about the format hang. A throwaway name dir keeps the
+            # state inside the container untouched.
             # Output goes to a FILE, never a pipe. The process being
             # diagnosed spins at 100% CPU and never exits, so it holds
             # the stdout pipe open forever and a plain `tail` blocks on
@@ -185,22 +224,31 @@ dump_hdfs_pod_internals() {
             # chatty. With no pipe in the chain the writer can never
             # keep the shell blocked.
             echo "--- trace A: gosu + full env (the failing invocation) ---"
-            ( ulimit -f 4096; timeout -k 5 25 gosu hdfs /bin/bash -x \
-                /opt/hadoop/bin/hdfs version </dev/null > /tmp/traceA.log 2>&1 ) || true
+            ( ulimit -f 8192; timeout -k 5 40 gosu hdfs /bin/bash -x \
+                /opt/hadoop/bin/hdfs namenode -format -force -nonInteractive \
+                -Ddfs.namenode.name.dir=file:///tmp/nn-traceA \
+                </dev/null > /tmp/traceA.log 2>&1 ) || true
             echo "traceA bytes: $(wc -c < /tmp/traceA.log 2>/dev/null || echo 0)"
-            tail -60 /tmp/traceA.log 2>&1
+            tail -80 /tmp/traceA.log 2>&1
             echo "--- trace B: su - (the variant that reaches the JVM) ---"
-            ( ulimit -f 4096; timeout -k 5 25 su - hdfs -c \
-                "/opt/hadoop/bin/hdfs version" </dev/null > /tmp/traceB.log 2>&1 ) || true
+            ( ulimit -f 8192; timeout -k 5 40 su - hdfs -c \
+                "/bin/bash -x /opt/hadoop/bin/hdfs namenode -format -force -nonInteractive -Ddfs.namenode.name.dir=file:///tmp/nn-traceB" \
+                </dev/null > /tmp/traceB.log 2>&1 ) || true
             echo "traceB bytes: $(wc -c < /tmp/traceB.log 2>/dev/null || echo 0)"
-            tail -40 /tmp/traceB.log 2>&1
+            tail -60 /tmp/traceB.log 2>&1
             echo "--- trace C: gosu + empty env ---"
-            ( ulimit -f 4096; timeout -k 5 25 gosu hdfs /usr/bin/env -i \
+            ( ulimit -f 8192; timeout -k 5 40 gosu hdfs /usr/bin/env -i \
                 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-                /opt/hadoop/bin/hdfs version </dev/null > /tmp/traceC.log 2>&1 ) || true
+                /bin/bash -x /opt/hadoop/bin/hdfs namenode -format -force -nonInteractive \
+                -Ddfs.namenode.name.dir=file:///tmp/nn-traceC \
+                </dev/null > /tmp/traceC.log 2>&1 ) || true
             echo "traceC bytes: $(wc -c < /tmp/traceC.log 2>/dev/null || echo 0)"
-            tail -40 /tmp/traceC.log 2>&1
-        ' 2>&1 || true
+            tail -60 /tmp/traceC.log 2>&1
+        ' > "$dump_out" 2>&1 || true
+    echo "dump bytes: $(wc -c < "$dump_out" 2>/dev/null || echo 0)"
+    head -c 400000 "$dump_out" 2>/dev/null
+    echo
+    echo "=== end HDFS pod internals ==="
 }
 
 deploy_hdfs_pod() {
@@ -210,12 +258,12 @@ deploy_hdfs_pod() {
     local manifest="${4:-}"              # empty → auto-pick by mode
     local timeout="${5:-120}"            # 120 simple, 300 kerberos
     local attempts="${6:-30}"
-    # Per-probe timeout. `hdfs dfsadmin -report` is an IPC client: when
-    # the NameNode is not up it retries ipc.client.connect.max.retries
-    # (45) x ipc.client.connect.timeout (20s) before giving up, i.e.
-    # ~15 minutes per attempt. With no bound the FIRST attempt blocks
-    # the loop, the attempt counter never advances, and the diagnostic
-    # dump never runs - the job then hangs until GitHub's 6h timeout.
+    # Per-probe timeout. The bound lives on the RUNNER side, around the
+    # whole `kubectl exec`. An in-container timeout is not enough: it
+    # can only kill its direct child (`su`), and the JVM that `su`
+    # started is a grandchild that survives the kill while still holding
+    # the exec stdout pipe — `kubectl exec` then never returns and the
+    # readiness loop wedges on its FIRST attempt.
     local probe_timeout="${7:-30}"
 
     # Default manifest to mode-appropriate path when caller didn't override.
@@ -273,10 +321,10 @@ deploy_hdfs_pod() {
     local report_cmd
     if [ "$mode" = "kerberos" ]; then
         report_cmd=( kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec hdfs --
-            timeout -k 5 "$probe_timeout" /opt/hadoop/bin/hdfs dfsadmin -report )
+            /opt/hadoop/bin/hdfs dfsadmin -report )
     else
         report_cmd=( kubectl --kubeconfig "$kubeconfig" -n "$namespace" exec hdfs --
-            timeout -k 5 "$probe_timeout" su - hdfs -c "/opt/hadoop/bin/hdfs dfsadmin -report" )
+            su - hdfs -c "/opt/hadoop/bin/hdfs dfsadmin -report" )
     fi
 
     # kerberos failures are noisier (auth race, kdc reachability), so give
@@ -298,10 +346,11 @@ deploy_hdfs_pod() {
         # The probe writes to a FILE, never a pipe. A container-side
         # process that survives the kill cannot hold a pipe open, so
         # the shell can never be blocked by it — that is what turned
-        # the readiness loop into a 6h hang.
+        # the readiness loop into a 6h hang. The runner-side timeout
+        # is the outer bound; `|| probe_rc=$?` keeps the failure code.
         local probe_out=/tmp/hdfs-probe.out
         local probe_rc=0
-        "${report_cmd[@]}" > "$probe_out" 2>&1 || probe_rc=$?
+        timeout -k 10 "$probe_timeout" "${report_cmd[@]}" > "$probe_out" 2>&1 || probe_rc=$?
         if [ "$probe_rc" -eq 0 ] && grep -q "Live datanodes" "$probe_out"; then
             echo "HDFS ready after ${i} attempts"
             kubectl --kubeconfig "$kubeconfig" -n "$namespace" logs hdfs 2>&1 | tail -5
