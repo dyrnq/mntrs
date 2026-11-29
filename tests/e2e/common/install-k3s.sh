@@ -17,12 +17,30 @@ if [[ -n "${__INSTALL_K3S_LOADED:-}" ]]; then
 fi
 __INSTALL_K3S_LOADED=1
 
+# The k3s version is pinned on purpose.
+#
+# `get.k3s.io` installs the floating `stable` channel by default, which makes
+# a CI result depend on *when* the workflow ran rather than on the commit
+# under test. The stable channel moved from v1.36.5+k3s1 to v1.37.2+k3s1
+# between 2026-10-26 and 2026-11-08, and under v1.37.2 the CSI e2e HDFS
+# fixture's NameNode never finishes coming up — the readiness loop always
+# exhausts its 30 attempts with "Connection refused" on hdfs:8020. See issue
+# #700 for the full analysis. v1.36.5+k3s1 is the last version under which
+# every k3s-backed job was green (CSI e2e HDFS simple + HDFS Kerberos, and
+# CSI Integration Test).
+#
+# Override with K3S_VERSION=vX.Y.Z+k3sN when bumping deliberately.
+K3S_VERSION="${K3S_VERSION:-v1.36.5+k3s1}"
+
 install_k3s() {
     local retries="${1:-3}"
     local kubeconfig="${2:-/tmp/kubeconfig}"
     local i
+    # get.k3s.io reads INSTALL_K3S_VERSION from the environment and installs
+    # exactly that version rather than whatever `stable` currently points at.
+    export INSTALL_K3S_VERSION="${K3S_VERSION}"
     for i in $(seq 1 "$retries"); do
-        echo "k3s install attempt $i..."
+        echo "k3s install attempt $i (version ${K3S_VERSION})..."
         if curl -sfL --retry 3 --retry-delay 5 https://get.k3s.io | sh -; then
             break
         fi
