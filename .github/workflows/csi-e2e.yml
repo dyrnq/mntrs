@@ -348,3 +348,43 @@ jobs:
         run: |
           . tests/e2e/common/ci-cleanup.sh
           cleanup_k8s_pod_svc hdfs csi-mntrs /tmp/kubeconfig
+
+  # Diagnostic-only job (issue #560).
+  #
+  # The HDFS fixture is broken on ubuntu-latest: the NameNode in the
+  # dyrnq/hdfs pod never comes up and the container-side `hdfs` command
+  # spins at ~100% CPU without ever starting the JVM. On ubuntu-24.04
+  # the same fixture works, so the diagnostic inside deploy-hdfs-pod.sh
+  # (which only fires when the readiness loop fails) never runs there.
+  #
+  # This job exists solely to reproduce the failure on ubuntu-latest and
+  # capture the container internals. It builds no CSI image and runs no
+  # e2e test - the deploy step is EXPECTED to fail, and the diagnostic
+  # output in its log is the point.
+  csi-e2e-hdfs-diag:
+    name: csi-e2e (HDFS diag)
+    runs-on: ubuntu-latest
+
+    env:
+      KUBECONFIG: /tmp/kubeconfig
+      KEEP_ON_FAIL: '1'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup-k3s-test-env
+        with:
+          retries: '3'
+          kubeconfig: /tmp/kubeconfig
+          fuse_mode: csi-e2e
+
+      - name: Deploy HDFS Pod (diagnostic)
+        run: |
+          . tests/e2e/common/deploy-hdfs-pod.sh
+          deploy_hdfs_pod simple csi-mntrs /tmp/kubeconfig
+
+      - name: Cleanup
+        if: always()
+        run: |
+          . tests/e2e/common/ci-cleanup.sh
+          cleanup_k8s_pod_svc hdfs csi-mntrs /tmp/kubeconfig
