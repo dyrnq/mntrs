@@ -39,6 +39,32 @@ metadata:
     app: hdfs
 spec:
   hostname: hdfs
+  # Ubuntu 26.04 kernels from 7.0.0-41 on stack the containerd AppArmor
+  # profile on top of the inherited one (CVE-2026-90231). Under the
+  # stacked "cri-containerd.apparmor.d//&unconfined" label, a signal
+  # sent from one thread of a process to another thread of the SAME
+  # process is silently dropped — no "DENIED" in the audit log.
+  #
+  # gosu drops privileges with syscall.Setgid/Setuid, which Go
+  # implements as syscall.AllThreadsSyscall: it signals every sibling
+  # thread and then spins in sched_yield until they acknowledge. With
+  # the signal swallowed, the spin never ends and gosu never reaches
+  # its execve — the target program is never started.
+  #
+  # That is exactly what the dyrnq/hdfs image does: its s6 services
+  # run "gosu hdfs /opt/hadoop/bin/hdfs namenode -format" and
+  # "gosu hdfs /opt/hadoop/bin/hdfs dfsadmin -report". On an affected
+  # host both hang before the JVM starts, so the NameNode never
+  # formats and the readiness loop always times out.
+  #
+  # Unconfined sidesteps it (the alternative — rebuilding the image
+  # with setpriv instead of gosu — is a change in another repo).
+  # Docker-based fixtures are unaffected: they run under the plain
+  # docker-default label, not the stacked containerd one, which is why
+  # only the pod-based fixture went red.
+  securityContext:
+    appArmorProfile:
+      type: Unconfined
   containers:
     - name: hdfs
       image: dyrnq/hdfs:latest-debian
