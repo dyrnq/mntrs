@@ -156,9 +156,9 @@ checksum = "5d2050892d4691cf110586070786712b504985a4d37ed64a9cd8a402718e1706"
 
 [[package]]
 name = "asyncband"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e53c31fb18f42e765610b2146531390e56966f601d8ffca530d292a34fe4218"
+checksum = "5f8bb6c71aaeab1228c642815ce997b9a9a6ae8fe37f774afcf22361acbd349e"
 dependencies = [
  "hashbrown 0.17.2",
 ]
@@ -1771,9 +1771,9 @@ dependencies = [
 
 [[package]]
 name = "ipnet"
-version = "2.12.2"
+version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
+checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 dependencies = [
  "serde",
 ]
@@ -2184,7 +2184,6 @@ name = "mntrs"
 version = "0.0.1-alpha.4"
 dependencies = [
  "anyhow",
- "base64 0.23.1",
  "bytes",
  "clap",
  "crc32c",
@@ -2194,17 +2193,12 @@ dependencies = [
  "foyer-memory",
  "fuser",
  "futures",
- "http",
  "libc",
  "lz4_flex",
- "md-5",
  "moka",
  "once_cell",
  "opendal",
  "opendal-http-transport-reqwest",
- "reqsign-aws-v4",
- "reqsign-core",
- "reqsign-file-read-tokio",
  "reqwest",
  "rustix",
  "tempfile",
@@ -2573,7 +2567,7 @@ dependencies = [
  "reqsign-core",
  "reqsign-file-read-tokio",
  "serde",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "uuid",
 ]
 
@@ -3489,7 +3483,7 @@ version = "3.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "163fc123fc7cf763a7c7f00f56825100e5dba5002c682eaa46f0bcd789d01bcd"
 dependencies = [
- "asyncband 0.8.0",
+ "asyncband 0.8.1",
  "bytes",
  "form_urlencoded",
  "futures",
@@ -3529,7 +3523,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9cd6c9f06b9e2ca4e16f3067efebd75beb09448379356a7a3689c72faae0bea0"
 dependencies = [
  "anyhow",
- "asyncband 0.8.0",
+ "asyncband 0.8.1",
  "base64 0.23.1",
  "bytes",
  "form_urlencoded",
@@ -3551,7 +3545,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a1eb4e857da46e242365c17ad0bc8ed2899d7c04b38add449c21a309b8776786"
 dependencies = [
  "anyhow",
- "asyncband 0.8.0",
+ "asyncband 0.8.1",
  "base64 0.23.1",
  "bytes",
  "hex",
@@ -3564,7 +3558,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "windows-sys 0.61.2",
 ]
 
@@ -3585,7 +3579,7 @@ version = "3.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a805ce0398ab7bfae084937be718e0509388e234fa64e6e15c63ae805b75e48"
 dependencies = [
- "asyncband 0.8.0",
+ "asyncband 0.8.1",
  "bytes",
  "form_urlencoded",
  "http",
@@ -4002,9 +3996,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",

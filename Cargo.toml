@@ -33,22 +33,17 @@ opendal = { version = "0.59", features = ["services-s3", "services-gcs", "servic
 # depend on it directly so we can name `ReqwestTransport` in code
 # without depending on opendal's internal type re-exports.
 opendal-http-transport-reqwest = "0.59"
-# Direct S3 DeleteObjects signing for plan #64 (concurrent_delete).
-# Versions track reqsign 3.x line; PR #575 (#574) advanced the
-# lockfile to 3.2/3.3/3.0.5, PR #576 aligns the manifest. New
-# transitive `reqsign-aws-core 3.1.0` is pulled in by aws-v4 3.2
-# (extracted submodule).
-# opendal's BatchDeleter<S3Deleter> can't batch across FUSE
-# callbacks (each op.delete() builds a fresh deleter), so we
-# bypass opendal's delete path entirely and call S3 DeleteObjects
-# directly. reqsign-aws-v4 signs the request, md-5+base64 compute
-# the mandatory Content-MD5.
-reqsign-aws-v4 = "3.2"
-reqsign-core = "3.3"
-reqsign-file-read-tokio = "3.0.5"
-http = "1"
-md-5 = "0.11"
-base64 = "0.23"
+# The direct-S3-DeleteObjects signing stack that used to live here
+# (reqsign-aws-v4 / reqsign-core / reqsign-file-read-tokio / http /
+# md-5 / base64) has been dead since plan #64 settled on opendal's
+# `BatchDeleter<S3Deleter>`: opendal owns SigV4 signing and the
+# mandatory Content-MD5 end-to-end, so nothing in src/ or csi/ ever
+# imported these crates. They were kept as a pinned mirror of what
+# opendal pulls in, which had the side effect of freezing reqsign at
+# 3.x — reqsign 4.0 (a major rewrite) is unreachable while the pin
+# is here. Removed 2026-12-01; reqsign still reaches the binary
+# transitively via opendal-core / opendal-service-s3, at whatever
+# version opendal 0.59.x pins.
 # Hardware-accelerated CRC32C (x86 CRC32Q via SSE4.2; ARMv8.2-CRC32).
 # Used for disk cache block integrity checks; falls back to a
 # software implementation on CPUs without the corresponding ISA
