@@ -352,6 +352,7 @@ impl<F: CoreFilesystem + 'static> fuser::Filesystem for FuserAdapter<F> {
         _chgtime: Option<SystemTime>,
         _bkuptime: Option<SystemTime>,
         _flags: Option<fuser::BsdFileFlags>,
+        _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         let atime = atime.map(|t| match t {
@@ -605,6 +606,8 @@ impl<F: CoreFilesystem + 'static> fuser::Filesystem for FuserAdapter<F> {
         mode: u32,
         _umask: u32,
         flags: i32,
+        _kill_suid_gid: bool,
+        _owner: fuser::Owner,
         reply: ReplyCreate,
     ) {
         // Issue #307: NFC-normalize (see lookup for rationale).
@@ -659,7 +662,14 @@ impl<F: CoreFilesystem + 'static> fuser::Filesystem for FuserAdapter<F> {
         }
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
         let flags = if self.direct_io {
             FopenFlags::FOPEN_DIRECT_IO
         } else {
@@ -823,6 +833,7 @@ impl<F: CoreFilesystem + 'static> fuser::Filesystem for FuserAdapter<F> {
         name: &OsStr,
         _mode: u32,
         _umask: u32,
+        _owner: fuser::Owner,
         reply: ReplyEntry,
     ) {
         // Issue #307: NFC-normalize (see lookup for rationale).
@@ -852,9 +863,22 @@ impl<F: CoreFilesystem + 'static> fuser::Filesystem for FuserAdapter<F> {
         name: &OsStr,
         _newparent: INodeNo,
         newname: &OsStr,
-        _flags: fuser::RenameFlags,
+        flags: fuser::RenameFlags,
+        _owner: Option<fuser::Owner>,
         reply: ReplyEmpty,
     ) {
+        // fuser 0.19 forwards the extended rename flags: `renameat2`'s
+        // RENAME_NOREPLACE / RENAME_EXCHANGE / RENAME_WHITEOUT on Linux,
+        // and `renamex_np`'s RENAME_SWAP / RENAME_EXCL on macOS (the
+        // plain-rename opcode carries them on macOS only; everywhere
+        // else they arrive via FUSE_RENAME2). The backend rename is a
+        // plain overwrite, so we implement none of those flags and must
+        // answer EINVAL rather than silently doing an unflagged rename.
+        // A plain `mv` arrives with an empty flag set and still works.
+        if !flags.is_empty() {
+            reply.error(Errno::EINVAL);
+            return;
+        }
         // Issue #307: NFC-normalize both names (see lookup).
         let name = crate::util::nfc(&name.to_string_lossy());
         let newname = crate::util::nfc(&newname.to_string_lossy());
@@ -1027,6 +1051,7 @@ impl<F: CoreFilesystem + 'static> fuser::Filesystem for FuserAdapter<F> {
         parent: INodeNo,
         name: &OsStr,
         target: &std::path::Path,
+        _owner: fuser::Owner,
         reply: ReplyEntry,
     ) {
         // Issue #307: NFC-normalize (see lookup for rationale).

@@ -33,22 +33,17 @@ opendal = { version = "0.59", features = ["services-s3", "services-gcs", "servic
 # depend on it directly so we can name `ReqwestTransport` in code
 # without depending on opendal's internal type re-exports.
 opendal-http-transport-reqwest = "0.59"
-# Direct S3 DeleteObjects signing for plan #64 (concurrent_delete).
-# Versions track reqsign 3.x line; PR #575 (#574) advanced the
-# lockfile to 3.2/3.3/3.0.5, PR #576 aligns the manifest. New
-# transitive `reqsign-aws-core 3.1.0` is pulled in by aws-v4 3.2
-# (extracted submodule).
-# opendal's BatchDeleter<S3Deleter> can't batch across FUSE
-# callbacks (each op.delete() builds a fresh deleter), so we
-# bypass opendal's delete path entirely and call S3 DeleteObjects
-# directly. reqsign-aws-v4 signs the request, md-5+base64 compute
-# the mandatory Content-MD5.
-reqsign-aws-v4 = "3.2"
-reqsign-core = "3.3"
-reqsign-file-read-tokio = "3.0.5"
-http = "1"
-md-5 = "0.11"
-base64 = "0.23"
+# The direct-S3-DeleteObjects signing stack that used to live here
+# (reqsign-aws-v4 / reqsign-core / reqsign-file-read-tokio / http /
+# md-5 / base64) has been dead since plan #64 settled on opendal's
+# `BatchDeleter<S3Deleter>`: opendal owns SigV4 signing and the
+# mandatory Content-MD5 end-to-end, so nothing in src/ or csi/ ever
+# imported these crates. They were kept as a pinned mirror of what
+# opendal pulls in, which had the side effect of freezing reqsign at
+# 3.x — reqsign 4.0 (a major rewrite) is unreachable while the pin
+# is here. Removed 2026-12-01; reqsign still reaches the binary
+# transitively via opendal-core / opendal-service-s3, at whatever
+# version opendal 0.59.x pins.
 # Hardware-accelerated CRC32C (x86 CRC32Q via SSE4.2; ARMv8.2-CRC32).
 # Used for disk cache block integrity checks; falls back to a
 # software implementation on CPUs without the corresponding ISA
@@ -78,15 +73,25 @@ foyer-memory = "0.22.3"
 
 
 [target.'cfg(unix)'.dependencies]
-fuser = "0.18"
+fuser = "0.19"
 
 [target.'cfg(windows)'.dependencies]
-winfsp = { version = "0.13", features = ["async-io", "notify", "windows-62"] }
+# The `windows-62` feature was dropped 2026-12-01: it exists only so
+# that `FspError` gains `From<windows 0.62 …>` conversions. We don't
+# use them — `winfsp` only implements that `From` for the exact
+# `windows` version *it* was compiled against (0.61.x, plus 0.62
+# behind the feature), so it never applies to the NTSTATUS values of
+# the `windows` version we track. Every NTSTATUS we hand to WinFSP is
+# un-nested to a raw i32 by our own `ntstatus()` helper
+# (src/core_fs/winfsp.rs), which keeps the adapter independent of
+# whichever `windows` version is in the graph. Keeping the feature
+# would pin a second, unused copy of the `windows` crate (0.62.x)
+# into the Windows build now that we track 0.101.
+winfsp = { version = "0.13", features = ["async-io", "notify"] }
 winfsp-sys = "0.12.1"
-# 0.62 introduced per-subfeature gates under `Win32_System`; we need
-# `Win32_System_Console` for src/cmd/mount.rs:2230 (set_window_text).
-# Issue #610.
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }
+# We need `Win32_System_Console` for src/cmd/mount.rs:2243 (the
+# Ctrl+C console handler). Issue #610.
+windows = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }
 widestring = "1.2"
 
 [features]
