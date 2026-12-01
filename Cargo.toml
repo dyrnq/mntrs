@@ -77,12 +77,16 @@ fuser = "0.19"
 
 [target.'cfg(windows)'.dependencies]
 # The `windows-62` feature was dropped 2026-12-01: it exists only so
-# that `FspError` gains `From<windows 0.62 …>` conversions, and we
-# never convert a windows error into an `FspError` implicitly — every
-# NTSTATUS we hand to WinFSP is un-nested to a raw i32 first
-# (`FspError::NTSTATUS(s.0)`, src/core_fs/winfsp.rs:464). Keeping the
-# feature would pin a second, unused copy of the `windows` crate
-# (0.62.x) into the Windows build now that we track 0.101.
+# that `FspError` gains `From<windows 0.62 …>` conversions. We don't
+# use them — `winfsp` only implements that `From` for the exact
+# `windows` version *it* was compiled against (0.61.x, plus 0.62
+# behind the feature), so it never applies to the NTSTATUS values of
+# the `windows` version we track. Every NTSTATUS we hand to WinFSP is
+# un-nested to a raw i32 by our own `ntstatus()` helper
+# (src/core_fs/winfsp.rs), which keeps the adapter independent of
+# whichever `windows` version is in the graph. Keeping the feature
+# would pin a second, unused copy of the `windows` crate (0.62.x)
+# into the Windows build now that we track 0.101.
 winfsp = { version = "0.13", features = ["async-io", "notify"] }
 winfsp-sys = "0.12.1"
 # We need `Win32_System_Console` for src/cmd/mount.rs:2243 (the

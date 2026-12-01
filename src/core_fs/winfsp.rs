@@ -439,6 +439,21 @@ fn wildcard_match_inner(pat: &[u8], name: &[u8]) -> bool {
     helper(pat, name)
 }
 
+/// Convert a `windows` NTSTATUS into the `FspError` WinFSP expects.
+///
+/// `winfsp` only ships `impl From<NTSTATUS> for FspError` for the exact
+/// `windows` crate version *it* was compiled against — 0.61.x, plus
+/// 0.62 behind its `windows-62` feature. We track `windows` 0.101, so
+/// that `From` impl does not apply to our NTSTATUS values and neither
+/// `STATUS_X.into()` nor `FspError::from(STATUS_X)` compiles.
+///
+/// Un-nesting the raw i32 ourselves (`NTSTATUS` is a transparent
+/// newtype in every `windows` version we have used) keeps the adapter
+/// independent of which `windows` version is in the dependency graph.
+fn ntstatus(status: windows::Win32::Foundation::NTSTATUS) -> FspError {
+    FspError::NTSTATUS(status.0)
+}
+
 /// map std::io::Error to winfsp::Result error type.
 ///
 /// Issue #305 Tier 1: pre-fix only 5 ErrorKind variants mapped to
@@ -452,66 +467,62 @@ fn wildcard_match_inner(pat: &[u8], name: &[u8]) -> bool {
 /// see actionable errors.
 fn io_err_to_status(e: std::io::Error) -> winfsp::FspError {
     use windows::Win32::Foundation::{
-        NTSTATUS, STATUS_ACCESS_DENIED, STATUS_CANCELLED, STATUS_CONNECTION_ABORTED,
+        STATUS_ACCESS_DENIED, STATUS_CANCELLED, STATUS_CONNECTION_ABORTED,
         STATUS_CONNECTION_REFUSED, STATUS_CONNECTION_RESET, STATUS_DISK_FULL, STATUS_END_OF_FILE,
         STATUS_INVALID_PARAMETER, STATUS_IO_TIMEOUT, STATUS_NETWORK_NAME_DELETED,
         STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_PIPE_DISCONNECTED,
         STATUS_UNSUCCESSFUL,
     };
-    // NTSTATUS is a transparent newtype; FspError::NTSTATUS takes
-    // the raw i32 underneath. .0 un-nests it without an extra
-    // conversion.
-    let nt = |s: NTSTATUS| FspError::NTSTATUS(s.0);
     match e.kind() {
         // "the file/dir/object is not there" — most common path error.
         // Win32 callers (cmd, Explorer, robocopy) use this to decide
         // between "skip" (NotFound) vs "retry" (everything else).
-        std::io::ErrorKind::NotFound => nt(STATUS_OBJECT_NAME_NOT_FOUND),
+        std::io::ErrorKind::NotFound => ntstatus(STATUS_OBJECT_NAME_NOT_FOUND),
         // ACL / write-protected / immutable file.
-        std::io::ErrorKind::PermissionDenied => nt(STATUS_ACCESS_DENIED),
+        std::io::ErrorKind::PermissionDenied => ntstatus(STATUS_ACCESS_DENIED),
         // CreateFile(FILE_CREATE) on a path that already exists;
         // WinFSP passes this through to e.g. `New-Item` / robocopy.
-        std::io::ErrorKind::AlreadyExists => nt(STATUS_OBJECT_NAME_COLLISION),
+        std::io::ErrorKind::AlreadyExists => ntstatus(STATUS_OBJECT_NAME_COLLISION),
         // Bad UTF-8 in path, negative seek, etc.
-        std::io::ErrorKind::InvalidInput => nt(STATUS_INVALID_PARAMETER),
+        std::io::ErrorKind::InvalidInput => ntstatus(STATUS_INVALID_PARAMETER),
         // opendal surfaces S3 507 Insufficient Storage / Azure
         // ServerBusy + disk-full conditions here.
-        std::io::ErrorKind::StorageFull => nt(STATUS_DISK_FULL),
+        std::io::ErrorKind::StorageFull => ntstatus(STATUS_DISK_FULL),
         // Backends with their own timeout layer (opendal TimeoutLayer
         // + rclone's HTTPTimeout) surface here. Without this mapping
         // the WinFSP driver timeout (10s, see #312) masks the real
         // cause as STATUS_UNSUCCESSFUL.
-        std::io::ErrorKind::TimedOut => nt(STATUS_IO_TIMEOUT),
+        std::io::ErrorKind::TimedOut => ntstatus(STATUS_IO_TIMEOUT),
         // TLS / HTTP connection lost mid-request. Without this map,
         // resume-on-read sees "device error" instead of "connection
         // reset" and Explorer pops a generic retry dialog.
-        std::io::ErrorKind::ConnectionReset => nt(STATUS_CONNECTION_RESET),
+        std::io::ErrorKind::ConnectionReset => ntstatus(STATUS_CONNECTION_RESET),
         // Local TCP socket closed by peer (rare for object storage,
         // but covers httpx/hyper keep-alive races).
-        std::io::ErrorKind::ConnectionAborted => nt(STATUS_CONNECTION_ABORTED),
+        std::io::ErrorKind::ConnectionAborted => ntstatus(STATUS_CONNECTION_ABORTED),
         // Endpoint closed listener — S3-compatible stores in private
         // VPCs / misconfigured DNS.
-        std::io::ErrorKind::ConnectionRefused => nt(STATUS_CONNECTION_REFUSED),
+        std::io::ErrorKind::ConnectionRefused => ntstatus(STATUS_CONNECTION_REFUSED),
         // SMB / NFS mapped-drive read/write where the peer dropped.
-        std::io::ErrorKind::BrokenPipe => nt(STATUS_PIPE_DISCONNECTED),
+        std::io::ErrorKind::BrokenPipe => ntstatus(STATUS_PIPE_DISCONNECTED),
         // opendal surfaces read cancellations here. The kernel treats
         // STATUS_CANCELLED as "retry-allowed" which is the correct
         // semantic for an interrupted read.
-        std::io::ErrorKind::Interrupted => nt(STATUS_CANCELLED),
+        std::io::ErrorKind::Interrupted => ntstatus(STATUS_CANCELLED),
         // HTTP body returned fewer bytes than Content-Length claimed.
         // Without this map, large file reads through `Range:` cuts
         // see "device error" instead of the actionable "unexpected
         // EOF" — robocopy retries the whole file instead of resuming.
-        std::io::ErrorKind::UnexpectedEof => nt(STATUS_END_OF_FILE),
+        std::io::ErrorKind::UnexpectedEof => ntstatus(STATUS_END_OF_FILE),
         // Backend accepted the request but wrote zero bytes (S3 200
         // with empty body on a PUT, Azure 0-length Blob). Almost
         // always a quota / permission issue that DISK_FULL surfaces
         // more usefully than UNSUCCESSFUL.
-        std::io::ErrorKind::WriteZero => nt(STATUS_DISK_FULL),
+        std::io::ErrorKind::WriteZero => ntstatus(STATUS_DISK_FULL),
         // Network name deleted (SMB session expired, RDS gateway
         // timeout). Distinct from ConnectionReset so admin tools can
         // recognise it.
-        std::io::ErrorKind::NetworkUnreachable => nt(STATUS_NETWORK_NAME_DELETED),
+        std::io::ErrorKind::NetworkUnreachable => ntstatus(STATUS_NETWORK_NAME_DELETED),
         // Genuinely unmapped (e.g. ErrorKind::Other from a backend
         // that wrapped a domain-specific code). Preserve the source
         // error string in a tracing event so operators can diagnose
@@ -523,7 +534,7 @@ fn io_err_to_status(e: std::io::Error) -> winfsp::FspError {
                 kind = ?e.kind(),
                 "io_err_to_status: unmapped std::io::ErrorKind; mapping to STATUS_UNSUCCESSFUL"
             );
-            nt(STATUS_UNSUCCESSFUL)
+            ntstatus(STATUS_UNSUCCESSFUL)
         }
     }
 }
@@ -1445,7 +1456,7 @@ impl<F: CoreFilesystem + 'static> FileSystemContext for WinFspAdapter<F> {
                 // clear error instead of silently doing
                 // nothing.
                 if context.is_dir {
-                    return Err(STATUS_INVALID_DEVICE_REQUEST.into());
+                    return Err(ntstatus(STATUS_INVALID_DEVICE_REQUEST));
                 }
                 let attr = self.inner.getattr(context.ino).map_err(io_err_to_status)?;
                 core_attr_to_file_info(&attr, file_info);
@@ -2444,7 +2455,7 @@ impl<F: CoreFilesystem + 'static> FileSystemContext for WinFspAdapter<F> {
                         kind = ?attr.kind,
                         "winfsp::get_reparse_point_by_name: component is not a symlink, returning STATUS_INVALID_DEVICE_REQUEST"
                     );
-                    return Err(FspError::from(STATUS_INVALID_DEVICE_REQUEST));
+                    return Err(ntstatus(STATUS_INVALID_DEVICE_REQUEST));
                 }
                 let ino = attr.ino;
                 let target_bytes = self
@@ -2543,7 +2554,7 @@ impl<F: CoreFilesystem + 'static> FileSystemContext for WinFspAdapter<F> {
                 );
                 // Parse the REPARSE_DATA_BUFFER header.
                 if buffer.len() < 8 {
-                    return Err(FspError::from(STATUS_INVALID_PARAMETER));
+                    return Err(ntstatus(STATUS_INVALID_PARAMETER));
                 }
                 let reparse_tag =
                     u32::from_le_bytes(buffer[0..4].try_into().expect("4-byte slice"));
@@ -2558,7 +2569,7 @@ impl<F: CoreFilesystem + 'static> FileSystemContext for WinFspAdapter<F> {
                         reparse_tag = format_args!("0x{reparse_tag:08X}"),
                         "winfsp::set_reparse_point: unsupported reparse tag, returning STATUS_NOT_IMPLEMENTED"
                     );
-                    return Err(FspError::from(STATUS_NOT_IMPLEMENTED));
+                    return Err(ntstatus(STATUS_NOT_IMPLEMENTED));
                 }
                 // For SymbolicLinkReparseBuffer the layout is:
                 //   8..10  SubstituteNameOffset u16
@@ -2568,7 +2579,7 @@ impl<F: CoreFilesystem + 'static> FileSystemContext for WinFspAdapter<F> {
                 //   16..20 Flags                u32
                 //   20..   PathBuffer           [u16; ...]
                 if buffer.len() < 20 {
-                    return Err(FspError::from(STATUS_INVALID_PARAMETER));
+                    return Err(ntstatus(STATUS_INVALID_PARAMETER));
                 }
                 let sub_off =
                     u16::from_le_bytes(buffer[8..10].try_into().expect("2-byte slice")) as usize;
@@ -2584,7 +2595,7 @@ impl<F: CoreFilesystem + 'static> FileSystemContext for WinFspAdapter<F> {
                 let prt_start = path_buffer_start + prt_off;
                 let prt_end = prt_start + prt_len;
                 if sub_end > buffer.len() || prt_end > buffer.len() {
-                    return Err(FspError::from(STATUS_INVALID_PARAMETER));
+                    return Err(ntstatus(STATUS_INVALID_PARAMETER));
                 }
                 // Decode UTF-16LE → String for storage.
                 // Win32 symlinks are typically ASCII or
@@ -2753,7 +2764,7 @@ impl<F: CoreFilesystem + 'static> FileSystemContext for WinFspAdapter<F> {
                 // Only handle SYMLINK — junctions / mount
                 // points out of scope.
                 if reparse_tag != 0xA000_000C && reparse_tag != 0 {
-                    return Err(FspError::from(STATUS_NOT_IMPLEMENTED));
+                    return Err(ntstatus(STATUS_NOT_IMPLEMENTED));
                 }
                 let _ = context;
                 // We don't actually unlink the placeholder file
@@ -3053,7 +3064,7 @@ impl<F: CoreFilesystem + 'static> FileSystemContext for WinFspAdapter<F> {
             "get_security",
             AssertUnwindSafe(|| {
                 if !self.acl_enabled {
-                    return Err(STATUS_INVALID_DEVICE_REQUEST.into());
+                    return Err(ntstatus(STATUS_INVALID_DEVICE_REQUEST));
                 }
                 let sd: &[u8; 72] = if context.is_dir {
                     &self.dir_security_descriptor
@@ -3063,7 +3074,7 @@ impl<F: CoreFilesystem + 'static> FileSystemContext for WinFspAdapter<F> {
                 let sd_len = sd.len() as u64;
                 if let Some(buf) = security_descriptor {
                     if buf.len() < sd.len() {
-                        return Err(STATUS_BUFFER_TOO_SMALL.into());
+                        return Err(ntstatus(STATUS_BUFFER_TOO_SMALL));
                     }
                     // SAFETY: `buf` is the kernel-provided
                     // SD buffer of at least `sd.len()`
@@ -3118,7 +3129,7 @@ impl<F: CoreFilesystem + 'static> FileSystemContext for WinFspAdapter<F> {
             "set_security",
             AssertUnwindSafe(|| {
                 if !self.acl_enabled {
-                    return Err(STATUS_INVALID_DEVICE_REQUEST.into());
+                    return Err(ntstatus(STATUS_INVALID_DEVICE_REQUEST));
                 }
                 tracing::debug!(
                     ino = context.ino,
@@ -3200,7 +3211,7 @@ impl<F: CoreFilesystem + 'static> FileSystemContext for WinFspAdapter<F> {
         // VolumeParams::pass_query_directory_filename is enabled).
         catch_panic(
             "get_dir_info_by_name",
-            AssertUnwindSafe(|| Err(STATUS_INVALID_DEVICE_REQUEST.into())),
+            AssertUnwindSafe(|| Err(ntstatus(STATUS_INVALID_DEVICE_REQUEST))),
         )
     }
 
@@ -3242,7 +3253,7 @@ impl<F: CoreFilesystem + 'static> FileSystemContext for WinFspAdapter<F> {
                 // $DATA stream.
                 stream
                     .set_name_raw(&[] as &[u16])
-                    .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+                    .map_err(|_| ntstatus(STATUS_INSUFFICIENT_RESOURCES))?;
                 let mut cursor: u32 = 0;
                 // append_to_buffer returns false when
                 // the buffer is too small. We treat
@@ -3518,7 +3529,7 @@ impl<F: CoreFilesystem + 'static> FileSystemContext for WinFspAdapter<F> {
                     tracing::debug!(
                         "winfsp::read_directory: not a dir, returning INVALID_DEVICE_REQUEST"
                     );
-                    return Err(STATUS_INVALID_DEVICE_REQUEST.into());
+                    return Err(ntstatus(STATUS_INVALID_DEVICE_REQUEST));
                 }
 
                 // Issue #306: readdir_with_attrs serves entries
@@ -3784,8 +3795,9 @@ mod tests {
     /// over-eager wrap that loses error information.
     #[test]
     fn catch_panic_propagates_normal_error() {
-        let result: Result<()> =
-            catch_panic("test_method", || Err(STATUS_INVALID_DEVICE_REQUEST.into()));
+        let result: Result<()> = catch_panic("test_method", || {
+            Err(ntstatus(STATUS_INVALID_DEVICE_REQUEST))
+        });
         match result {
             Err(FspError::NTSTATUS(nt)) if nt == STATUS_INVALID_DEVICE_REQUEST.0 => {}
             other => panic!(
