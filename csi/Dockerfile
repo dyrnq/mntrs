@@ -12,10 +12,12 @@
 #          died with E0658 "use of unstable library feature
 #          `atomic_try_update`" — release-image run 40075594001 on
 #          tag v0.0.1-alpha.3.
+#   1.99 (unchanged) — opendal 0.60's MSRV is 1.95, which the 1.99
+#          pin already satisfies (issue #722).
 #
-# The repo's MSRV is therefore 1.95 (try_update); 1.99 is used here to
-# match CI exactly, so the Docker builder and CI compile the same
-# Cargo.lock with the same compiler.
+# The repo's MSRV is therefore 1.95 (try_update, and opendal 0.60);
+# 1.99 is used here to match CI exactly, so the Docker builder and CI
+# compile the same Cargo.lock with the same compiler.
 FROM rust:1.99-slim-bookworm AS builder
 
 # protobuf-compiler's apt `Recommends` is libprotobuf-dev (the

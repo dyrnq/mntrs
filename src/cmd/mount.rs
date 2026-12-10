@@ -4,7 +4,7 @@ use anyhow::{Result, anyhow};
 #[cfg(not(windows))]
 use fuser::MountOption;
 use opendal::Operator;
-use opendal::layers::{CapabilityCheckLayer, ConcurrentLimitLayer, RetryLayer, TimeoutLayer};
+use opendal::layers::{ConcurrentLimitLayer, RetryLayer, TimeoutLayer};
 // Probe F: HTTP-level S3 DELETE tracing. Set
 // MNTRS_OPENDAL_HTTP_LOG=1 to wrap the operator with
 // `LoggingLayer`, which emits one tracing event per
@@ -12,7 +12,7 @@ use opendal::layers::{CapabilityCheckLayer, ConcurrentLimitLayer, RetryLayer, Ti
 // the `RUST_LOG=opendal_layer::logging=info` filter. Purpose:
 // compare the per-DELETE HTTP trace against rclone's
 // S3.DeleteObject to see if mntrs issues extra HEAD/STAT
-// or adds overhead layers (retry/timeout/capability-check)
+// or adds overhead layers (retry/timeout/concurrency-limit)
 // that rclone doesn't have.
 use opendal::layers::LoggingLayer;
 #[cfg(feature = "sftp")]
@@ -2581,8 +2581,7 @@ fn apply_operator_with_client(
         .with_context(ctx)
         .layer(TimeoutLayer::new().with_io_timeout(std::time::Duration::from_secs(30)))
         .layer(RetryLayer::new().with_max_times(3).with_factor(2.0))
-        .layer(ConcurrentLimitLayer::new(16))
-        .layer(CapabilityCheckLayer::new());
+        .layer(ConcurrentLimitLayer::new(16));
     // Probe F: optional LoggingLayer. See comment near
     // the use-statement at the top of mount.rs for what
     // this surfaces. Guarded by MNTRS_OPENDAL_HTTP_LOG so
@@ -2607,8 +2606,9 @@ async fn build_operator(
     match url.scheme() {
         #[cfg(not(feature = "sftp"))]
         "sftp" => Err(anyhow!(
-            "sftp support requires building with `--features sftp` (the openssh crate \
-             doesn't compile on Windows; opt-in to keep default builds portable)"
+            "sftp support requires building with `--features sftp` (opendal 0.60's SFTP \
+             backend is a pure-Rust russh client; we keep it opt-in so default builds \
+             don't pull the SSH dep subtree)"
         )),
         "s3" => build_s3(&url, opts).await,
         "gs" | "gcs" => build_gcs(&url, opts).await,
@@ -3200,15 +3200,19 @@ async fn build_webdav(url: &url::Url, opts: &HashMap<String, String>) -> Result<
 /// Options (via --opt):
 ///   user                 — SSH username (default: current user)
 ///   key                  — path to SSH private key file
-///   known_hosts_strategy — "accept" to skip host key verification (default: strict)
+///   password             — SSH password (mutually exclusive with `key`)
+///   known_hosts_strategy — "strict" (default) / "add" (trust on first use,
+///                          records the host key) / "accept" (accept any
+///                          host key, do not read or write `known_hosts`)
 #[cfg(feature = "sftp")]
 async fn build_sftp(url: &url::Url, opts: &HashMap<String, String>) -> Result<BuiltOperator> {
     let host = url.host_str().unwrap_or("localhost");
     let port = url.port().unwrap_or(22);
-    // opendal SFTP expects the endpoint in `ssh://[user@]host[:port]`
-    // format (same as openssh). A bare `host:port` is passed to ssh as
-    // the destination argument, which ssh then tries to resolve as a
-    // hostname (failing with "Could not resolve hostname host:port").
+    // opendal 0.60's SFTP backend is a pure-Rust SSH client (russh),
+    // not a wrapper around the system `ssh` binary. It parses the
+    // endpoint as `[user@]host[:port]` or `ssh://[user@]host[:port]`
+    // and rejects a path or query in it ("set the remote directory with
+    // `root`") — we pass the directory via `root` below.
     let endpoint = format!("ssh://{host}:{port}");
     let mut builder = Sftp::default().endpoint(&endpoint);
     let p = url.path().trim_start_matches('/');
@@ -3218,6 +3222,22 @@ async fn build_sftp(url: &url::Url, opts: &HashMap<String, String>) -> Result<Bu
     if let Some(v) = opts.get("user") {
         builder = builder.user(v);
     }
+    // opendal 0.60 added password authentication; 0.59.5's
+    // openssh-based backend was key-only, so `--opt password=` was
+    // accepted by our CLI but never reached opendal. `key` and
+    // `password` are mutually exclusive upstream (opendal rejects the
+    // combination with `ConfigInvalid` at build time) — we check it
+    // here so the error names our `--opt` spelling instead of
+    // opendal's.
+    if let Some(v) = opts.get("password") {
+        if opts.get("key").is_some_and(|k| !k.is_empty()) {
+            anyhow::bail!(
+                "--opt key= and --opt password= are mutually exclusive for sftp:// \
+                 (pick one authentication method)"
+            );
+        }
+        builder = builder.password(v);
+    }
     if let Some(v) = opts.get("key") {
         builder = builder.key(v);
     }
@@ -3225,9 +3245,15 @@ async fn build_sftp(url: &url::Url, opts: &HashMap<String, String>) -> Result<Bu
         builder = builder.known_hosts_strategy(v);
     }
     // SFTP uses SSH transport (no HTTP layer / no reqwest client
-    // needed). opendal 0.58.1's Operator::new returns a ready-to-use
-    // Operator; no .finish() step (RFC #7740).
-    Ok(Operator::new(builder)?)
+    // needed for the data path), but we still route it through the
+    // shared builder helper so it gets the same timeout / retry /
+    // concurrency-limit layers as every other backend.
+    let (operator, http) = apply_operator_with_tls(builder, opts)?;
+    Ok(BuiltOperator {
+        operator,
+        http,
+        s3_delete_config: None,
+    })
 }
 
 #[cfg(test)]

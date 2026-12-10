@@ -5528,7 +5528,7 @@ impl CoreFilesystem for MntrsFs {
             // "full" vs "user" split was removed; the composed
             // capability already accounts for layers).
             let cap = self.op.info().capability();
-            if !cap.write_can_append && !cap.write_can_multi {
+            if !cap.write_can_append() && !cap.write_can_multi() {
                 tracing::error!(
                     path = %path,
                     backend = %self.op.info().scheme(),
@@ -7052,15 +7052,19 @@ impl CoreFilesystem for MntrsFs {
     /// `O_CREAT|O_EXCL` (issue #160).
     ///
     /// Strategy:
-    /// 1. Check `Capability::write_with_if_not_exists` — only
-    ///    S3, GCS, azblob, oss, cos, obs, b2, vercel-blob, fs
-    ///    (and the sftp backend via patch) support it. Memory
-    ///    and HDFS do not, so we fall back to `create()` (which
-    ///    overwrites). On those backends the FUSE adapter will
-    ///    see success and kernel `O_EXCL` users will silently
-    ///    get a new ino pointing at overwritten content — this
-    ///    is the same pre-existing behavior on those backends
-    ///    before #160, so no regression.
+    /// 1. Check `Capability::write_with_if_not_exists` — with
+    ///    opendal 0.60.0 the backends that support it are S3,
+    ///    GCS, azblob, OSS, COS, fs, **WebDAV** and
+    ///    **HDFS-native** (plus the in-process Memory backend
+    ///    used by the tests, and SFTP when the opt-in `sftp`
+    ///    feature is on). OBS, B2, Vercel Blob, Aliyun Drive,
+    ///    WebHDFS and HDFS-JNI do **not**. On those backends we
+    ///    fall back to `create()` (which overwrites). On those
+    ///    backends the FUSE adapter will see success and kernel
+    ///    `O_EXCL` users will silently get a new ino pointing at
+    ///    overwritten content — this is the same pre-existing
+    ///    behavior on those backends before #160, so no
+    ///    regression.
     /// 2. When supported, use `op.write_options` with
     ///    `if_not_exists: true`. On S3 this maps to
     ///    `If-None-Match: *` (one RTT, atomic).
@@ -7084,7 +7088,7 @@ impl CoreFilesystem for MntrsFs {
         // paths (atomic-create workloads). **debug** still,
         // matching create() level.
         tracing::debug!(parent = _parent, name, "FUSE create_excl entry");
-        if !self.op.info().capability().write_with_if_not_exists {
+        if !self.op.info().capability().write_with_if_not_exists() {
             // Backend doesn't support atomic create — fall back
             // to the regular `create()` (overwrite semantics).
             return self.create(_parent, name, _mode);
@@ -8103,7 +8107,10 @@ impl CoreFilesystem for MntrsFs {
                         .collect()
                 })
                 .unwrap_or_default();
-            user_meta.insert(key, val.to_string());
+            // `key` is cloned because the drop-path warning below
+            // still needs it — one String clone is negligible next
+            // to the read-modify-write round trip.
+            user_meta.insert(key.clone(), val.to_string());
             // 3. read existing content. Bytes are identical
             //    to what's already on the backend — opendal's
             //    read returns them via mem_cache when warm.
@@ -8122,15 +8129,46 @@ impl CoreFilesystem for MntrsFs {
             // opendal truncate every chunk to zero bytes and spin
             // in an `advance(0)` loop forever. Only set the chunk
             // when it is non-zero.
-            let write_fut = op.write_with(path.as_ref(), bytes).user_metadata(user_meta);
-            let write_fut = if self.buffer_size > 0 {
-                write_fut.chunk(self.buffer_size as usize)
+            //
+            // opendal 0.60.0 rejects a `user_metadata` map on a
+            // backend that doesn't advertise `write_with_user_metadata`
+            // (see `can_store_user_metadata`). Attach the map only
+            // when the backend can store it; otherwise the file
+            // content is still rewritten but the xattr is dropped —
+            // the pre-0.60 behaviour that `src/core_fs/winfsp.rs`
+            // documents for the Windows `fs` backend. Log the loss so
+            // it isn't silent.
+            //
+            // The two arms are separate statements because
+            // `.user_metadata(...)` returns a *different* concrete
+            // `OperatorFuture` type than the bare `write_with(...)`;
+            // both arms yield the same `Result<Metadata>` value, so
+            // the `if` still type-checks.
+            let write_result = if self.can_store_user_metadata() {
+                let write_fut = op.write_with(path.as_ref(), bytes).user_metadata(user_meta);
+                let write_fut = if self.buffer_size > 0 {
+                    write_fut.chunk(self.buffer_size as usize)
+                } else {
+                    write_fut
+                };
+                write_fut.await
             } else {
-                write_fut
+                tracing::warn!(
+                    path = %path,
+                    backend = %op.info().scheme(),
+                    key = %key,
+                    "xattr not persisted: backend does not support user metadata \
+                     (opendal write_with_user_metadata = false)"
+                );
+                let write_fut = op.write_with(path.as_ref(), bytes);
+                let write_fut = if self.buffer_size > 0 {
+                    write_fut.chunk(self.buffer_size as usize)
+                } else {
+                    write_fut
+                };
+                write_fut.await
             };
-            write_fut
-                .await
-                .map_err(|e| std::io::Error::other(format!("write_with failed: {e}")))?;
+            write_result.map_err(|e| std::io::Error::other(format!("write_with failed: {e}")))?;
             Ok::<(), std::io::Error>(())
         })?;
         // 5. invalidate the path-keyed attr cache so the next
@@ -8222,15 +8260,33 @@ impl CoreFilesystem for MntrsFs {
                 .to_vec();
             // Issue #670: `buffer_size == 0` means "keep opendal's
             // default chunk" — see the setxattr path above.
-            let write_fut = op.write_with(path.as_ref(), bytes).user_metadata(new_map);
-            let write_fut = if self.buffer_size > 0 {
-                write_fut.chunk(self.buffer_size as usize)
+            //
+            // opendal 0.60.0 rejects a `user_metadata` map on a
+            // backend that doesn't advertise `write_with_user_metadata`
+            // — and the guard is `is_some()`, so an **empty** map
+            // (this file's last xattr being removed) trips it too.
+            // See `can_store_user_metadata`. We reach this write only
+            // when the backend actually returned user metadata
+            // (`existing` was non-empty), so the capability is
+            // normally present; the `else` arm is the safety net.
+            let write_result = if self.can_store_user_metadata() {
+                let write_fut = op.write_with(path.as_ref(), bytes).user_metadata(new_map);
+                let write_fut = if self.buffer_size > 0 {
+                    write_fut.chunk(self.buffer_size as usize)
+                } else {
+                    write_fut
+                };
+                write_fut.await
             } else {
-                write_fut
+                let write_fut = op.write_with(path.as_ref(), bytes);
+                let write_fut = if self.buffer_size > 0 {
+                    write_fut.chunk(self.buffer_size as usize)
+                } else {
+                    write_fut
+                };
+                write_fut.await
             };
-            write_fut
-                .await
-                .map_err(|e| std::io::Error::other(format!("write_with failed: {e}")))?;
+            write_result.map_err(|e| std::io::Error::other(format!("write_with failed: {e}")))?;
             Ok::<(), std::io::Error>(())
         })?;
         self.attr_cache.remove(path_for_cache.as_ref());
@@ -8801,6 +8857,42 @@ impl MntrsFs {
             bytes = bytes.len(),
             "populate_cache_from_backend: populated cache from backend"
         );
+    }
+
+    /// Whether the backend can persist opendal *user metadata* — our
+    /// xattr store.
+    ///
+    /// opendal 0.60.0 turned the write path's user-metadata handling
+    /// from "silently drop the map when the backend doesn't advertise
+    /// the capability" into a hard `ErrorKind::Unsupported`
+    /// (`opendal-core-0.60.0/src/raw/ops.rs:1550-1552`):
+    ///
+    /// ```text
+    /// if self.user_metadata().is_some() && !capability.write_with_user_metadata() {
+    ///     return Err(new_unsupported_error(Operation::Write, "user_metadata"));
+    /// }
+    /// ```
+    ///
+    /// The guard tests `is_some()`, **not** `!is_empty()` — upstream's
+    /// own upgrade guide spells this out ("including an explicitly
+    /// empty one"). So both of our write sites are affected:
+    ///
+    ///   * `setxattr` — the merged map always has ≥ 1 entry.
+    ///   * `removexattr` — the rebuilt map is **empty** when the file
+    ///     had exactly one xattr, which still trips the guard.
+    ///
+    /// Backends we enable that lack the capability: `fs` (opendal
+    /// gates `write_with_user_metadata` behind `#[cfg(unix)]`, so the
+    /// Windows `fs` backend has *never* stored user metadata),
+    /// `hdfs-native`, `webhdfs`, `vercel-blob`, `aliyun-drive`.
+    ///
+    /// We keep the pre-0.60 behaviour (don't attach the map at all on
+    /// those backends) rather than surfacing opendal's error, because
+    /// `src/core_fs/winfsp.rs` documents the "SetEaFile will not
+    /// error, but the data may not roundtrip" contract for the
+    /// Windows `fs` backend. The loss is logged instead of silent.
+    fn can_store_user_metadata(&self) -> bool {
+        self.op.info().capability().write_with_user_metadata()
     }
 }
 
