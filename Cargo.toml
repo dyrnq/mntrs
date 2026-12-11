@@ -23,7 +23,15 @@ moka = { version = "0.12.15", features = ["sync"] }
 bytes = "1.12"
 unicode-normalization = "0.1.25"
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "hickory-dns"] }
-opendal = { version = "0.59", features = ["services-s3", "services-gcs", "services-azblob", "services-hdfs-native", "services-webhdfs", "services-oss", "services-cos", "services-obs", "services-b2", "services-vercel-blob", "services-aliyun-drive", "services-fs", "services-memory", "services-webdav", "layers-capability-check"] }
+# `auto-simulate` is load-bearing for us: SimulateLayer is what makes
+# `op.stat("some/dir/")` resolve on object stores (S3/GCS/OSS/... have
+# no directory objects) by asking for a one-entry listing page. It also
+# provides the recursive-list walk (Depth: 1 PROPFIND) and the
+# list_with_glob client-side simulation. opendal 0.60 enables it by
+# default but its upgrade guide says a future release will drop it
+# from the default feature set — pin it explicitly so we don't lose
+# directory stat on a future bump.
+opendal = { version = "0.60", features = ["auto-simulate", "services-s3", "services-gcs", "services-azblob", "services-hdfs-native", "services-webhdfs", "services-oss", "services-cos", "services-obs", "services-b2", "services-vercel-blob", "services-aliyun-drive", "services-fs", "services-memory", "services-webdav"] }
 # Reqwest-based HTTP transport for opendal 0.58.1+ (RFC #7740
 # provider model). `HttpClientLayer` was removed in 0.58; the
 # transport is now installed via
@@ -32,7 +40,7 @@ opendal = { version = "0.59", features = ["services-s3", "services-gcs", "servic
 # `http-transport-reqwest` feature, but doesn't `pub use` it; we
 # depend on it directly so we can name `ReqwestTransport` in code
 # without depending on opendal's internal type re-exports.
-opendal-http-transport-reqwest = "0.59"
+opendal-http-transport-reqwest = "0.60"
 # The direct-S3-DeleteObjects signing stack that used to live here
 # (reqsign-aws-v4 / reqsign-core / reqsign-file-read-tokio / http /
 # md-5 / base64) has been dead since plan #64 settled on opendal's
@@ -43,7 +51,9 @@ opendal-http-transport-reqwest = "0.59"
 # 3.x — reqsign 4.0 (a major rewrite) is unreachable while the pin
 # is here. Removed 2026-12-01; reqsign still reaches the binary
 # transitively via opendal-core / opendal-service-s3, at whatever
-# version opendal 0.59.x pins.
+# version opendal 0.60.x pins.
+# (opendal 0.60.0 moved reqsign to 4.0.0, so the "reqsign 4.0 is
+# unreachable" caveat above is now resolved upstream — see issue #722.)
 # Hardware-accelerated CRC32C (x86 CRC32Q via SSE4.2; ARMv8.2-CRC32).
 # Used for disk cache block integrity checks; falls back to a
 # software implementation on CPUs without the corresponding ISA
@@ -97,9 +107,13 @@ widestring = "1.2"
 [features]
 default = []
 hdfs-jni = ["opendal/services-hdfs"]
-# SFTP backend. The openssh crate (used by opendal-service-sftp) doesn't
-# compile on Windows — gate it behind an opt-in feature so default builds
-# (incl. CI Windows job) don't pull it in.
+# SFTP backend. opendal 0.60 rewrote opendal-service-sftp from the
+# `openssh` crate (which shelled out to the system `ssh` binary and
+# didn't compile on Windows) onto pure-Rust `russh` / `russh-sftp`.
+# It still stays behind an opt-in feature: the backend needs an
+# SSH endpoint at runtime and pulls a sizeable new dep subtree
+# (russh, ssh-key, ssh-encoding, …) that default builds — including
+# the CI Windows job — don't need.
 sftp = ["opendal/services-sftp"]
 
 [workspace]

@@ -120,6 +120,32 @@ fn rmdir_non_existent_is_ok() {
     assert!(fs.rmdir(1, "nope_dir").is_ok());
 }
 
+/// opendal 0.60.0's memory backend refuses to delete a directory that
+/// still has children — `ErrorKind::Unexpected` / "directory not empty"
+/// (`opendal-core-0.60.0/src/services/memory/core.rs:78-87`). That
+/// matches POSIX `rmdir(2)` (ENOTEMPTY) and the `fs` backend, which
+/// already rejected non-empty dirs before 0.60.
+///
+/// opendal 0.59.5's memory backend just dropped the directory marker
+/// and left the subtree orphaned, so `rmdir` on a non-empty directory
+/// used to "succeed" and silently corrupt the tree. Lock in the
+/// corrected behaviour so a future bump can't silently reintroduce it.
+#[test]
+fn rmdir_non_empty_dir_is_error() {
+    let fs = make_fs();
+    fs.mkdir(1, "notempty").unwrap();
+    let (attr, fh) = fs.create(1, "notempty/f.txt", 0o644).unwrap();
+    fs.release(attr.ino, fh).unwrap();
+    assert!(
+        fs.rmdir(1, "notempty").is_err(),
+        "rmdir on a non-empty directory must fail (POSIX ENOTEMPTY)"
+    );
+    // The failed rmdir must not have removed the directory or the
+    // file inside it.
+    assert!(fs.lookup(1, "notempty").is_ok());
+    assert!(fs.lookup(1, "notempty/f.txt").is_ok());
+}
+
 #[test]
 fn nested_mkdir_then_readdir() {
     let fs = make_fs();
@@ -206,6 +232,12 @@ fn create_in_nested_new_dir() {
     assert_eq!(bytes, b"deep data");
     fs.release(looked.ino, rd).unwrap();
     fs.unlink(1, "nested/deep/file.txt").unwrap();
+    // Remove the inner directory before the outer one: opendal
+    // 0.60.0's memory backend rejects deleting a directory that still
+    // has children ("directory not empty"), matching POSIX ENOTEMPTY.
+    // 0.59.5 silently dropped the marker, so this used to pass with
+    // `nested/deep` still present.
+    fs.rmdir(1, "nested/deep").unwrap();
     fs.rmdir(1, "nested").unwrap();
 }
 

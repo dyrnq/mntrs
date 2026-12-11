@@ -3285,12 +3285,20 @@ impl<F: CoreFilesystem + 'static> FileSystemContext for WinFspAdapter<F> {
     //
     // Caveat (called out in #501 body): the opendal fs backend
     // on Windows advertises `write_with_user_metadata = false`
-    // (`#[cfg(unix)]` in opendal-service-fs/src/backend.rs:148).
+    // (opendal-service-fs gates it behind `#[cfg(unix)]`).
     // So while SetEaFile/GetEaFile will *not error*, the data
     // may not roundtrip through opendal's user_metadata map on
     // Windows fs backends. Memory backend + future backends
     // with metadata support will roundtrip correctly. ADS-based
     // storage (`file:user.foo`) is a separate follow-up.
+    //
+    // opendal 0.60.0 note: the write path now *rejects* a
+    // user-metadata map on a backend without the capability
+    // (`opendal-core-0.60.0/src/raw/ops.rs:1550`), where 0.59.5
+    // silently dropped it. `MntrsFs::can_store_user_metadata`
+    // keeps the pre-0.60 behaviour — don't attach the map on
+    // such backends — so the "will not error" contract above
+    // still holds.
     fn get_extended_attributes(
         &self,
         context: &Self::FileContext,

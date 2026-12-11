@@ -364,6 +364,21 @@ jobs:
           Set-Content -LiteralPath $seedPath -Value "hello s3`n" -NoNewline
           & $mcliBin cp $seedPath "ci/ci-bucket/s3-test.txt" 2>&1 | Out-Null
           Write-Host "seeded s3://ci-bucket/s3-test.txt"
+          # Sub-test 10 (symlink) points the link at `_ci_small.txt`.
+          # On the memory backend that file is created by sub-test 4
+          # ("write small file"), but the s3 job skips sub-test 4
+          # (#332 — the write IRP hangs on this backend). Without a
+          # target the link dangles and the kernel's target
+          # resolution aborts the open with STATUS_OBJECT_NAME_NOT_FOUND
+          # ("Could not find file 'W:\_ci_symlink.txt'"). The
+          # sub-test's own header calls non-existent targets out of
+          # scope, so seed a real target instead of relaxing that
+          # precondition. Observed as an intermittent failure in CI
+          # run 48504809989.
+          $symlinkSeedPath = Join-Path $minioDir "_ci_small.txt"
+          Set-Content -LiteralPath $symlinkSeedPath -Value "small s3`n" -NoNewline
+          & $mcliBin cp $symlinkSeedPath "ci/ci-bucket/_ci_small.txt" 2>&1 | Out-Null
+          Write-Host "seeded s3://ci-bucket/_ci_small.txt"
           # --- Run the s3 e2e (silo stays alive in this step) ---
           . tests/e2e/common/mount-test.ps1
           $s3Result = Mount-Test -Backend s3 `
