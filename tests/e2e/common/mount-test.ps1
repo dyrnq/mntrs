@@ -589,6 +589,14 @@ function Mount-Test {
     $symlinkPath = "$MountPath\_ci_symlink.txt"
     $symlinkTarget = "$MountPath\_ci_small.txt"
     if (Should-Skip 10) { Write-Host "  (skipped: -SkipSubTests 10)" } else {
+    # Which step we are in — the catch blocks below report it so a
+    # failure names the step that actually blew up. Without it every
+    # exception in this sub-test surfaced as "symlink create
+    # rejected", which is wrong for the steps after the create (the
+    # read-through-the-link step in particular: CI run 48504809989
+    # reported a *create* rejection for a failure that happened in
+    # step 4, and sent the triage down the wrong path).
+    $symlinkStep = 'cleanup'
     try {
         # Step 0 — clean any leftover from a prior failed run.
         # The s3 backend persists across remounts, so a previous
@@ -614,12 +622,14 @@ function Mount-Test {
             }
         }
         # Step 1 — create the link.
+        $symlinkStep = 'create'
         New-Item -ItemType SymbolicLink -Path $symlinkPath -Target $symlinkTarget -ErrorAction Stop | Out-Null
         Write-Host "  [OK]   symlink created (target=$symlinkTarget)"
 
         # Step 2 — verify the kernel sees it as a symlink
         # (`LinkType` is the canonical PowerShell view of
         # FILE_ATTRIBUTE_REPARSE_POINT).
+        $symlinkStep = 'linktype-check'
         $linkObj = Get-Item -LiteralPath $symlinkPath -ErrorAction Stop
         if ($linkObj.LinkType -ne 'SymbolicLink') {
             Fail "symlink LinkType = '$($linkObj.LinkType)', expected 'SymbolicLink'"
@@ -628,6 +638,7 @@ function Mount-Test {
 
         # Step 3 — verify the target path PowerShell reports
         # matches what we passed to New-Item.
+        $symlinkStep = 'target-check'
         $reportedTarget = $linkObj.Target
         if ([string]::IsNullOrEmpty($reportedTarget)) {
             Fail "symlink Target is empty"
@@ -649,6 +660,7 @@ function Mount-Test {
         # mutated by earlier sub-tests), so we only assert that
         # Get-Content succeeds — the literal content is verified
         # by sub-test 5/6 elsewhere.
+        $symlinkStep = 'read-through-link'
         $null = Get-Content -LiteralPath $symlinkPath -Raw -ErrorAction Stop
         Write-Host "  [OK]   Get-Content round-trip via symlink"
 
@@ -690,6 +702,7 @@ function Mount-Test {
         # FILE_ACTION_REMOVED event from the WinFSP
         # notify timer, so the cmd `dir` output is
         # authoritative.
+        $symlinkStep = 'delete'
         function Test-PathFresh([string]$p) {
             # cmd's exit code is 0 when at least one
             # matching entry is found, non-zero when
@@ -736,9 +749,9 @@ function Mount-Test {
             Pass "symlink create/resolve/read OK (delete deferred to follow-up issue)"
         }
     } catch [System.IO.IOException] {
-        Fail "symlink create rejected: $($_.Exception.Message)"
+        Fail "symlink $symlinkStep failed: $($_.Exception.Message)"
     } catch {
-        Fail "symlink unexpected error: $($_.Exception.GetType().Name) - $($_.Exception.Message)"
+        Fail "symlink $symlinkStep unexpected error: $($_.Exception.GetType().Name) - $($_.Exception.Message)"
     } finally {
         # Known issue (#360): when step 5's Remove-Item fails, the
         # kernel rejects the unlink pre-IRP and the symlink is left
