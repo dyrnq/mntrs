@@ -31,7 +31,7 @@
 - **Status:** **Merged 2026-08-24**, shipped in **opendal 0.60.0** (`feat(services/s3): add conditional delete with if-match`). Azure services got the same in #8142.
 - **Impact on mntrs:** Tied to issue [#145](../issues/145) (rename/unlink S3 semantics). Today mntrs sends unconditional `DeleteObject` on `unlink`; if the object was modified between `lookup` and `unlink` (or by an external writer on a shared bucket), we silently delete the newer version. `If-Match` would give us CAS semantics — safe-delete against the version we stat'd.
 - **Workaround (current):** None. Document the race in the user-facing `mount` help; advise against concurrent writers on shared buckets.
-- **Action:** **Follow-up needed.** Wire the conditional delete into the FUSE `unlink` handler. Tracked in issue #722's follow-up list — deliberately *not* done in the opendal 0.60.0 bump PR: the unlink path carries the #614 / #619 / #620 fixes, and the change needs `InodeEntry` to carry the stat-time etag/version first.
+- **Action:** **Follow-up needed.** Wire the conditional delete into the FUSE `unlink` handler. Tracked in issue [#724](../issues/724) — deliberately *not* done in the opendal 0.60.0 bump PR: the unlink path carries the #614 / #619 / #620 fixes, and the change needs `InodeEntry` to carry the stat-time etag/version first.
 
 ---
 
