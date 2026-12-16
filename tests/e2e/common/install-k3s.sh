@@ -62,7 +62,44 @@ install_k3s() {
         mkdir -p ~/.kube
         cp "$kubeconfig" ~/.kube/config
     fi
-    kubectl --kubeconfig "$kubeconfig" wait --for=condition=Ready node --all --timeout=60s
+    # The node has to be *registered* before `kubectl wait` can match it.
+    #
+    # `kubectl wait --all` does NOT block when it currently matches zero
+    # objects — it fails immediately with "error: no matching resources
+    # found". The `--timeout` flag only starts counting once something
+    # matches; it is not "wait at most N seconds".
+    #
+    # The k3s API server can be listening before the node has registered
+    # itself, so there is a window where `kubectl get nodes` returns an
+    # empty list. On a slow runner this window is long enough to make
+    # the wait below fail with exit code 1 — a race, not a regression
+    # (other jobs running the same setup in the same run are often green).
+    #
+    # So: first poll until at least one node shows up, then wait for it to
+    # become Ready. Both steps are bounded and report a clear error.
+    for i in $(seq 1 30); do
+        if kubectl --kubeconfig "$kubeconfig" get nodes --no-headers 2>/dev/null | grep -q .; then
+            break
+        fi
+        if [ "$i" -eq 30 ]; then
+            echo "::error::no k3s node registered within 60s"
+            return 1
+        fi
+        sleep 2
+    done
+    # The node is registered but may still be NotReady (or get re-created
+    # while registering), so retry the Ready wait itself as well.
+    for i in $(seq 1 3); do
+        if kubectl --kubeconfig "$kubeconfig" wait --for=condition=Ready node --all --timeout=60s; then
+            break
+        fi
+        if [ "$i" -eq 3 ]; then
+            echo "::error::k3s node never became Ready"
+            return 1
+        fi
+        echo "::warning::k3s node not Ready yet (attempt $i/3), retrying in 5s"
+        sleep 5
+    done
 }
 
 # Direct invocation dispatch (when not sourced).
