@@ -112,14 +112,28 @@ KUBECTL="kubectl --kubeconfig ${KUBECONFIG}"
 STORAGE_URL="hdfs://${HDFS_HOSTNAME}:${HDFS_PORT}/"
 
 # ---------- helpers ----------
+# Failure accounting (issue #738). `fail` is the script's single abort
+# path: it bumps FAIL *before* exiting, so the tally cleanup() prints
+# reflects what actually happened. Before this, FAIL was never
+# incremented and every run -- including failing ones -- reported
+# "0 failed".
+PASS=0
+FAIL=0
+
 log()  { printf '\033[1;34m[%s]\033[0m %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
-fail() { printf '\033[1;31m[FAIL]\033[0m %s\n' "$*" >&2; exit "${2:-1}"; }
+fail() { FAIL=$((FAIL + 1)); printf '\033[1;31m[FAIL]\033[0m %s\n' "$*" >&2; exit "${2:-1}"; }
 pass() { printf '\033[1;32m[PASS]\033[0m %s\n' "$*" >&2; }
 
 # shellcheck disable=SC2329
 cleanup() {
     local exit_code=$?
     log "cleanup (exit=$exit_code)..."
+    # A failing run aborts before the end-of-script summary, so print the
+    # tally here — otherwise the log says "0 failed" no matter what went
+    # wrong (issue #738).
+    if [[ "${exit_code}" -ne 0 ]]; then
+        log "  summary: ${PASS} passed, ${FAIL} failed"
+    fi
     # KEEP_ON_FAIL=1: on a non-zero exit, leave everything in place so the
     # nodeplugin logs / test pod / HDFS pod can be inspected. The HDFS Pod
     # lives in the same namespace as the CSI deploy, so deleting the deploy
@@ -137,7 +151,11 @@ cleanup() {
     ${KUBECTL} delete pvc "mntrs-csi-e2e-hdfs-krb-dyn" -n "${E2E_NAMESPACE}" --ignore-not-found 2>/dev/null || true
     ${KUBECTL} delete sc "mntrs-dyn-hdfs-krb-e2e" --ignore-not-found 2>/dev/null || true
     if [[ "${SKIP_DEPLOY:-0}" != "1" && -n "${DEPLOY_DIR:-}" ]]; then
-        ${KUBECTL} delete -f "${DEPLOY_DIR}/" --ignore-not-found 2>/dev/null || true
+        # --wait=false: the namespace teardown runs through the namespace
+        # controller and can stall on a pod that refuses to terminate (a
+        # live FUSE mount is a known cause). The cluster is disposable, so
+        # don't block the script on it.
+        ${KUBECTL} delete -f "${DEPLOY_DIR}/" --ignore-not-found --wait=false 2>/dev/null || true
         # The keytab/krb5.conf Role+RoleBinding live in 04-nodeplugin-rbac.yaml
         # (appended by the deploy step), so `delete -f` above already removes
         # them. No Secret/ConfigMap to clean up — the nodeplugin fetches those
@@ -588,8 +606,8 @@ ${KUBECTL} -n "${E2E_NAMESPACE}" wait --for=condition=Ready pod/"${E2E_POD_NAME}
 
 # ---------- 5. run e2e tests ----------
 log "[5/9] running Kerberos e2e tests in pod..."
-PASS=0
-FAIL=0
+# PASS / FAIL are initialized with the helpers at the top of the script,
+# so failures in the setup phases are counted as well (issue #738).
 
 assert_in() {
     local desc="$1" needle="$2" haystack="$3"
@@ -814,7 +832,9 @@ log "  resize result: ${RESIZE_ERR}"
 log "  expansion assertion: CSI driver does not support expansion (expected)"
 
 # ---------- 9. summary ----------
+# `fail` aborts on the first failure, so reaching this point means every
+# check passed. The tally is printed here on the success path and by
+# cleanup() on the failure path (a failing run never reaches this line).
 log "[9/9] Kerberos e2e done: ${PASS} passed, ${FAIL} failed"
-trap - EXIT
-[[ "${KEEP_ON_FAIL:-0}" == "1" && $FAIL -gt 0 ]] || exit 0
-exit 2
+[[ "${FAIL}" -eq 0 ]] || exit 2
+exit 0
