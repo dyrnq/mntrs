@@ -165,6 +165,55 @@ else
     ok "csi-e2e.yml: no job disables KEEP_ON_FAIL"
 fi
 
+# --- the dump must still find the pods it is supposed to dump ---
+
+DUMP_SH="${REPO_ROOT}/tests/e2e/common/csi-dump-failure.sh"
+CSI_DEPLOY="${REPO_ROOT}/csi/deploy/kubernetes/1.20"
+
+# I10 — the label selectors the dump uses must match the labels the
+#       deployed pods carry. A rename on either side would silently
+#       turn the dump back into an empty file — the same false-green
+#       failure mode as this issue, one level down.
+for label in app=csi-controller-mntrs app=csi-nodeplugin-mntrs; do
+    short="${label#app=}"
+    # Anchored on both sides: an unanchored "app: csi-nodeplugin-mntrs"
+    # would still match a renamed "app: csi-nodeplugin-mntrs-v2".
+    if grep -qE -- "-l ${label}([[:space:]]|\$)" "${DUMP_SH}" \
+        && grep -rqsE "app: ${short}[[:space:]]*\$" "${CSI_DEPLOY}"; then
+        ok "the failure dump's selector ${label} matches the deployed pods"
+    else
+        err "the failure dump's selector ${label} matches no deployed pod"
+    fi
+done
+
+# I11 — the pod names the dump describes must be the ones the scripts
+#       actually create, and the dynamic pod must be the "<test_pod>-dyn"
+#       the dump looks for.
+for f in "${SCRIPTS[@]}"; do
+    name="$(basename "${f}")"
+    static_pod="$(grep -m1 -E '^E2E_POD_NAME="\$\{E2E_POD_NAME:-[^}]+\}"' "${f}" \
+        | sed -E 's/^E2E_POD_NAME="\$\{E2E_POD_NAME:-([^}]+)\}"$/\1/')"
+    dyn_pod="$(grep -m1 -E '^DYN_POD_NAME="[^"]+"' "${f}" \
+        | sed -E 's/^DYN_POD_NAME="([^"]+)"$/\1/')"
+
+    if [[ -z "${static_pod}" ]]; then
+        err "${name}: could not read the E2E_POD_NAME default"
+        continue
+    fi
+
+    if grep -qE "test_pod: ${static_pod}([[:space:]]|\$)" "${E2E_YML}"; then
+        ok "${name}: the failure dump describes the static pod ${static_pod}"
+    else
+        err "${name}: no 'test_pod: ${static_pod}' in csi-e2e.yml — the dump would describe nothing"
+    fi
+
+    if [[ "${dyn_pod}" == "${static_pod}-dyn" ]]; then
+        ok "${name}: the dynamic pod ${dyn_pod} matches the dump's '<test_pod>-dyn'"
+    else
+        err "${name}: the dynamic pod is '${dyn_pod}', but the dump looks for '${static_pod}-dyn'"
+    fi
+done
+
 printf '=== %d error(s) ===\n' "${ERRORS}"
 [[ "${ERRORS}" -eq 0 ]] || exit 1
 exit 0
