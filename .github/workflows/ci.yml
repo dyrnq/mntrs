@@ -177,13 +177,49 @@ jobs:
           CSI_PID=$!
           sleep 3
 
+          # csi-sanity failures are FATAL. Every RPC in the focus list is
+          # implemented by mntrs-csi, so a failure here is a real
+          # regression, not a known gap.
+          #
+          # Before issue #738 this step tried to downgrade a failure to a
+          # ::warning:: via a trailing `CSI_EXIT=$?`. That was dead code:
+          # GitHub Actions runs `run:` blocks under `bash -e`, so a failing
+          # csi-sanity aborted the step before the assignment — the step
+          # was red while the comment claimed it was tolerated. Capture
+          # the exit code explicitly (the `||` keeps errexit from firing),
+          # always stop the driver, and fail the job with csi-sanity's own
+          # code.
+          CSI_EXIT=0
           "$CSI_SANITY" --csi.endpoint=unix:///tmp/csi.sock \
             --csi.testvolumeparameters=/tmp/csi-test-params.yaml \
             --ginkgo.focus='NodePublishVolume|NodeUnpublishVolume|GetPluginInfo|Probe' \
             --ginkgo.skip='remove target path' \
-            2>&1
-          CSI_EXIT=$?
-          if [ $CSI_EXIT -ne 0 ]; then
-            echo "::warning::csi-sanity exited $CSI_EXIT (known: CSI driver unimplemented methods)"
+            2>&1 || CSI_EXIT=$?
+          kill $CSI_PID 2>/dev/null || true
+          if [ "$CSI_EXIT" -ne 0 ]; then
+            echo "::error::csi-sanity failed (exit ${CSI_EXIT}): every RPC in the focus list is implemented by mntrs-csi, so this is a regression"
+            exit "$CSI_EXIT"
           fi
-          kill $CSI_PID
+
+  # === CSI e2e script failure-path contract (issue #738) ===
+  #
+  # The CSI e2e scripts carry a failure-path contract: a failing run
+  # must exit non-zero, must report what failed, and — with
+  # KEEP_ON_FAIL=1 — must leave the cluster in place so the CI failure
+  # dump can still read the nodeplugin logs. Those invariants are
+  # invisible to the e2e jobs themselves (a broken failure path still
+  # reports success), so they are checked here instead.
+  #
+  # No cluster, no k3s, no backend: the lint greps the scripts and the
+  # behaviour test runs their helpers/cleanup with a stubbed kubectl.
+  csi-e2e-lint:
+    name: csi-e2e failure-path lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint the CSI e2e scripts
+        run: bash tests/e2e/csi/lint-failure-paths.sh
+
+      - name: Test the CSI e2e failure paths
+        run: bash tests/e2e/csi/failure-path-test.sh
