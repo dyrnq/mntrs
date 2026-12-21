@@ -13,22 +13,26 @@
 #   defaults: kubeconfig=/tmp/kubeconfig, namespace=csi-mntrs,
 #             out_dir=/tmp/csi-dump
 #
-# Dumps to stdout (NOT to files in out_dir) — the original step
-# dumped to stdout and the per-job Upload mount log artifact step
-# already captures the entire job's stdout. Direct-to-files mode
-# would require an additional upload-artifact step per dump, which
-# the original didn't have.
+# Writes every dump into out_dir AND echoes it to stdout — the files
+# are what the `Dump on failure` step uploads as an artifact, and the
+# stdout copy means the dump also shows up in the job log.
 #
 # All kubectl calls are `|| true` because the resources may not
 # exist yet if the failure was during csi-controller/nodeplugin
 # startup (e.g. image pull failure).
 #
 # test_pod: the static-publish pod name. The dynamic-publish pod
-# name is `<test_pod>-dyn`. csi-e2e jobs publish both a static
-# (`tests/e2e/csi/static/<backend>.yaml`) and dynamic
-# (`tests/e2e/csi/dynamic/<backend>.yaml`) PV, each consuming the
-# same StorageClass; both pods run the same test workload and are
-# scheduled concurrently for race detection.
+# name is `<test_pod>-dyn`. The e2e scripts create the static PV
+# inline (a heredoc inside the script) and the dynamic one through a
+# StorageClass, so the two pod names come from the script's
+# E2E_POD_NAME / DYN_POD_NAME rather than from a manifest file. The
+# static pod is torn down before the dynamic phase starts, so at most
+# one of the two exists at a time.
+#
+# This only produces anything useful if the e2e script left the
+# cluster in place — hence KEEP_ON_FAIL=1 in csi-e2e.yml (issue #738:
+# before the fix, s3.sh / hdfs.sh deleted everything on the way out
+# and this dump came up empty).
 
 # Guard against double-include.
 if [[ -n "${__CSI_DUMP_FAILURE_LOADED:-}" ]]; then
