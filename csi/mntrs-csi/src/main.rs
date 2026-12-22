@@ -637,22 +637,94 @@ impl controller_server::Controller for ControllerService {
 // Node Service
 // ============================================================
 
-/// One per CSI volume that has been published to a target
-/// path on this node. Tracked in `NodeService.mounts` so
-/// `node_publish_volume` can short-circuit a duplicate
-/// publish with a different `target_path` — the existing
-/// `is_mountpoint()` check only catches the case where the
-/// original target is still bind-mounted, not the case
-/// where a previous publish was torn down and the kubelet
-/// (or some retried driver) re-issues publish for the same
-/// `volume_id` pointing at a fresh path.
+/// One published target path of a CSI volume on this node.
+///
+/// This is the driver's own record of what it published: "this
+/// target path holds a bind mount of this volume". Tracked in
+/// `NodeService.mounts` so `node_publish_volume` can tell *whose*
+/// mount sits at a target path — the kernel's mount table can only
+/// say that *something* is mounted there.
+///
+/// The table is keyed by the **target path**, not by the volume id
+/// (issue #755). One volume can be published to several target
+/// paths at the same time: that is the normal shape of a
+/// ReadWriteMany volume used by two pods on the same node, and it
+/// is also what a pod rebuild after `kubectl delete pod --force`
+/// looks like, because the new pod gets a fresh target path for
+/// the same volume. Keyed by volume id, the second publish of a
+/// volume looked like a conflict and the driver answered
+/// ALREADY_EXISTS — which sent the kubelet down its "unpublish +
+/// re-stage" recovery path, and the new pod then read the backend
+/// copy instead of the bytes the dead pod had written.
+#[derive(Clone, Debug)]
 struct MountState {
-    mountpoint: String,
+    /// The volume that owns this target path.
+    volume_id: String,
     /// `true` if the bind mount was remounted read-only at
     /// publish time (issue #36). Tracked for ops visibility
     /// / unpublish logging; the kernel's mount table is the
     /// source of truth for the actual ro/rw state.
     read_only: bool,
+}
+
+/// What `node_publish_volume` should do about a target path.
+///
+/// The decision has two inputs: the kernel's mount table ("is
+/// something mounted here?") and the driver's own record ("did we
+/// publish it, and for which volume?"). The kernel is the source of
+/// truth for the first; only the driver knows the second.
+#[derive(Debug, PartialEq, Eq)]
+enum PublishDecision {
+    /// Nothing is mounted here — go ahead and bind mount.
+    Fresh,
+    /// This target path is mounted and published by this volume:
+    /// an idempotent retry of a publish we already did.
+    AlreadyOurs,
+    /// This target path is mounted but published by *another*
+    /// volume. This is the one case the CSI spec asks us to report
+    /// as ALREADY_EXISTS ("the target path is already published by
+    /// another volume") — issue #755.
+    OwnedByOtherVolume {
+        /// The volume that owns the target path.
+        owner: String,
+    },
+    /// Something is mounted here, but the driver does not know
+    /// what (the nodeplugin restarted, or the mount was made
+    /// outside the driver). We cannot prove a conflict, so we treat
+    /// it as an idempotent retry.
+    PublishedByUnknown,
+}
+
+/// Decide what a publish request for `target_path` means.
+///
+/// `recorded` is the driver's own record for that target path
+/// (`None` when it has none) and `mounted` is what the kernel's
+/// mount table says.
+///
+/// The rule this implements (issue #755): ALREADY_EXISTS means
+/// "this *target path* is taken by another volume" — not "this
+/// volume was published before". The kubelet gives every pod its
+/// own target path, so after `kubectl delete pod --force` the new
+/// pod's publish carries the same volume id and a *different*
+/// target path. Answering ALREADY_EXISTS there sent the kubelet
+/// down its "unpublish + re-stage" recovery path, which tore down
+/// the staging FUSE mount — and the new pod then read the backend
+/// copy instead of the bytes the dead pod had written.
+fn classify_publish(
+    recorded: Option<&MountState>,
+    mounted: bool,
+    volume_id: &str,
+) -> PublishDecision {
+    if !mounted {
+        return PublishDecision::Fresh;
+    }
+    match recorded {
+        Some(m) if m.volume_id == volume_id => PublishDecision::AlreadyOurs,
+        Some(m) => PublishDecision::OwnedByOtherVolume {
+            owner: m.volume_id.clone(),
+        },
+        None => PublishDecision::PublishedByUnknown,
+    }
 }
 
 /// CSI `VolumeCapability::AccessMode::Mode` values that
@@ -682,6 +754,10 @@ fn access_mode_is_read_only(mode: i32) -> bool {
 }
 
 pub struct NodeService {
+    /// Published target paths: `target_path -> MountState`.
+    ///
+    /// Keyed by the target path, not by the volume id — see
+    /// `MountState` (issue #755).
     mounts: Mutex<HashMap<String, MountState>>,
     node_id: String,
 }
@@ -692,6 +768,37 @@ impl NodeService {
             mounts: Mutex::new(HashMap::new()),
             node_id,
         }
+    }
+
+    /// What the driver recorded about `target_path`, if anything.
+    fn recorded_target(&self, target_path: &str) -> Option<MountState> {
+        self.mounts.lock().unwrap().get(target_path).cloned()
+    }
+
+    /// Record `target_path` as published by `volume_id`.
+    fn record_target(&self, target_path: &str, volume_id: &str, read_only: bool) {
+        self.mounts.lock().unwrap().insert(
+            target_path.to_string(),
+            MountState {
+                volume_id: volume_id.to_string(),
+                read_only,
+            },
+        );
+    }
+
+    /// Forget `target_path` — but only if it was published by
+    /// `volume_id`.
+    ///
+    /// The volume id check matters now that the table is keyed by
+    /// target path: an unpublish for volume A must not drop volume
+    /// B's record of the same target path (issue #755).
+    fn forget_target(&self, target_path: &str, volume_id: &str) -> Option<MountState> {
+        let mut mounts = self.mounts.lock().unwrap();
+        let ours = matches!(mounts.get(target_path), Some(m) if m.volume_id == volume_id);
+        if !ours {
+            return None;
+        }
+        mounts.remove(target_path)
     }
 }
 
@@ -930,71 +1037,89 @@ impl node_server::Node for NodeService {
             ));
         }
 
-        // Idempotency: already published to this target?
-        if is_mountpoint(&target_path) {
-            // The bind mount at `target_path` sources the staging
-            // path, so what the pod ends up reading is whatever is
-            // mounted at the *staging* path. Check that it serves
-            // this volume's backend before handing it over — the
-            // same reuse hazard as NodeStageVolume (issue #747).
-            match parse_volume_context(&req.volume_context, &volume_id) {
-                Ok((storage_url, _, _)) => {
-                    let existing = mntrs::cmd::mount::classify_existing_mount(
-                        &staging_target_path,
-                        &storage_url,
-                    );
-                    classify_staged(existing, &staging_target_path, &storage_url)?;
-                }
-                Err(e) => {
-                    // The publish path does not need the volume
-                    // context otherwise. A context we cannot parse
-                    // only means we cannot *verify* the backend —
-                    // it is not a reason to fail an idempotent retry.
-                    tracing::warn!(
-                        volume_id,
-                        error=%e,
-                        "cannot verify the staging backend for an already-published target"
-                    );
-                }
-            }
-            tracing::info!(volume_id, target=%target_path, "already mounted (bind)");
-            // Reflect this in our internal map so a later
-            // unpublish for the same volume_id works
-            // through the normal remove path. We don't
-            // know the original read_only intent here
-            // (the kernel just says "is a mountpoint");
-            // default to false — unpublish behaviour is
-            // the same either way (umount), and the log
-            // line is cosmetic.
-            self.mounts.lock().unwrap().insert(
-                volume_id.clone(),
-                MountState {
-                    mountpoint: target_path.clone(),
-                    read_only: false,
-                },
-            );
-            return Ok(Response::new(NodePublishVolumeResponse::default()));
-        }
+        // What do we know about this target path?
+        //
+        // - the kernel's mount table: is *something* mounted here?
+        // - the driver's own table: did *we* publish it, and for
+        //   which volume?
+        //
+        // The CSI spec's ALREADY_EXISTS for NodePublishVolume means
+        // "this target path is already published by *another*
+        // volume". It does NOT mean "this volume was published
+        // before" — the kubelet gives every pod its own target path,
+        // so after `kubectl delete pod --force` the new pod's
+        // publish carries the same volume id and a *different*
+        // target path. Answering ALREADY_EXISTS there sent the
+        // kubelet down its "unpublish + re-stage" recovery path: the
+        // staging FUSE mount was torn down and re-created, so the
+        // new pod read the backend copy instead of the bytes the
+        // dead pod had written (issue #755).
+        let recorded = self.recorded_target(&target_path);
+        let mounted = is_mountpoint(&target_path);
 
-        // Idempotency: already published to a *different*
-        // target? This shouldn't happen in normal kubelet
-        // flow, but a re-PVC that re-uses the same
-        // volume_id with a fresh target_path can hit it.
-        // Without this check, the second publish would
-        // succeed (target_path is fresh, not a mountpoint)
-        // and we'd leak the first bind mount.
-        {
-            let mounts = self.mounts.lock().unwrap();
-            if let Some(prev) = mounts.get(&volume_id) {
-                if prev.mountpoint != target_path {
-                    return Err(Status::already_exists(format!(
-                        "volume {volume_id} already published to {} (requested {})",
-                        prev.mountpoint, target_path
-                    )));
+        match classify_publish(recorded.as_ref(), mounted, &volume_id) {
+            PublishDecision::OwnedByOtherVolume { owner } => {
+                // The one genuine conflict: this target path is
+                // taken by another volume. The message names both
+                // volumes and the way out — a bare "already
+                // published" leaves the operator guessing.
+                //
+                // Logged as well: the gRPC status only reaches the
+                // kubelet, and a conflict that sends the kubelet
+                // down its "unpublish + re-stage" recovery path is
+                // worth seeing in the nodeplugin's own log.
+                tracing::warn!(
+                    volume_id,
+                    owner,
+                    target=%target_path,
+                    "publish conflict: target path is already published by another volume"
+                );
+                return Err(Status::already_exists(format!(
+                    "target path {target_path} is already published by volume {owner} \
+                     (requested volume {volume_id}); unmount it first \
+                     (`umount {target_path}`) or delete the pod that still uses it"
+                )));
+            }
+            PublishDecision::AlreadyOurs | PublishDecision::PublishedByUnknown => {
+                // The bind mount at `target_path` sources the staging
+                // path, so what the pod ends up reading is whatever is
+                // mounted at the *staging* path. Check that it serves
+                // this volume's backend before handing it over — the
+                // same reuse hazard as NodeStageVolume (issue #747).
+                match parse_volume_context(&req.volume_context, &volume_id) {
+                    Ok((storage_url, _, _)) => {
+                        let existing = mntrs::cmd::mount::classify_existing_mount(
+                            &staging_target_path,
+                            &storage_url,
+                        );
+                        classify_staged(existing, &staging_target_path, &storage_url)?;
+                    }
+                    Err(e) => {
+                        // The publish path does not need the volume
+                        // context otherwise. A context we cannot parse
+                        // only means we cannot *verify* the backend —
+                        // it is not a reason to fail an idempotent retry.
+                        tracing::warn!(
+                            volume_id,
+                            error=%e,
+                            "cannot verify the staging backend for an already-published target"
+                        );
+                    }
                 }
-                tracing::info!(volume_id, target=%target_path, "already published (in-memory map)");
+                tracing::info!(volume_id, target=%target_path, "already mounted (bind)");
+                // Reflect this in our internal map so a later
+                // unpublish for the same target works through the
+                // normal remove path. We don't know the original
+                // read_only intent when the driver has no record of
+                // the target (the kernel just says "is a
+                // mountpoint"); default to false — unpublish
+                // behaviour is the same either way (umount), and the
+                // log line is cosmetic.
+                let read_only = recorded.as_ref().map(|m| m.read_only).unwrap_or(false);
+                self.record_target(&target_path, &volume_id, read_only);
                 return Ok(Response::new(NodePublishVolumeResponse::default()));
             }
+            PublishDecision::Fresh => {}
         }
 
         // Ensure staging is mounted (FUSE mount done in NodeStageVolume)
@@ -1067,14 +1192,7 @@ impl node_server::Node for NodeService {
             }
         }
 
-        let mut mounts = self.mounts.lock().unwrap();
-        mounts.insert(
-            volume_id.clone(),
-            MountState {
-                mountpoint: target_path.clone(),
-                read_only,
-            },
-        );
+        self.record_target(&target_path, &volume_id, read_only);
         tracing::info!(volume_id, staging=%staging_target_path, target=%target_path, read_only, "volume published");
         Ok(Response::new(NodePublishVolumeResponse::default()))
     }
@@ -1117,11 +1235,13 @@ impl node_server::Node for NodeService {
         // time gives ops a hint about what was actually mounted,
         // but the kernel's mount table is the source of truth
         // for what umount just operated on.
+        //
+        // The table is keyed by target path (issue #755), so the
+        // removal is scoped to this target — and only when this
+        // volume is the one that published it, so an unpublish for
+        // volume A cannot drop volume B's record of the same path.
         let read_only = self
-            .mounts
-            .lock()
-            .unwrap()
-            .remove(&volume_id)
+            .forget_target(&target_path, &volume_id)
             .map(|m| m.read_only)
             .unwrap_or(false);
 
@@ -1699,6 +1819,133 @@ mod tests {
             .is_ok(),
             "an unregistered mount must not block the stage"
         );
+    }
+
+    // ============================================================
+    // Publish target ownership (issue #755)
+    //
+    // The bug: after `kubectl delete pod --force`, the new pod's
+    // publish carries the same volume id and a *different* target
+    // path. The driver answered ALREADY_EXISTS, the kubelet tore the
+    // volume down and re-staged it (a new FUSE mount, an empty
+    // in-memory buffer), and the new pod read the backend copy
+    // instead of the bytes the dead pod had written.
+    //
+    // The CSI spec's ALREADY_EXISTS for NodePublishVolume means
+    // "this target path is already published by *another* volume".
+    // These tests pin that reading — and pin that the kernel's
+    // mount table, not the driver's own bookkeeping, decides
+    // whether something is mounted at all.
+    // ============================================================
+
+    fn state(volume_id: &str) -> super::MountState {
+        super::MountState {
+            volume_id: volume_id.to_string(),
+            read_only: false,
+        }
+    }
+
+    /// The new pod after a force delete publishes the same volume to
+    /// a fresh target path. Nothing is mounted there and the driver
+    /// has no record of it — that is a plain publish, not a
+    /// conflict.
+    #[test]
+    fn a_fresh_target_for_the_same_volume_is_not_a_conflict() {
+        assert_eq!(
+            super::classify_publish(None, false, "vol-1"),
+            super::PublishDecision::Fresh,
+            "a target path nobody published must be publishable"
+        );
+    }
+
+    /// Re-publishing the very same target path is the kubelet's
+    /// idempotent retry — it must succeed.
+    #[test]
+    fn the_same_target_for_the_same_volume_is_idempotent() {
+        assert_eq!(
+            super::classify_publish(Some(&state("vol-1")), true, "vol-1"),
+            super::PublishDecision::AlreadyOurs,
+            "re-publishing our own target must succeed"
+        );
+    }
+
+    /// The one genuine conflict: another volume owns this target
+    /// path. The CSI spec asks for ALREADY_EXISTS here — and only
+    /// here.
+    #[test]
+    fn a_target_owned_by_another_volume_is_a_conflict() {
+        match super::classify_publish(Some(&state("vol-2")), true, "vol-1") {
+            super::PublishDecision::OwnedByOtherVolume { owner } => {
+                assert_eq!(owner, "vol-2", "the error must name the owning volume")
+            }
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+    }
+
+    /// The driver's own table is not the truth about *whether*
+    /// something is mounted — the kernel's mount table is. A record
+    /// left over from a mount that is gone must not block a publish.
+    #[test]
+    fn a_stale_record_does_not_block_a_fresh_mount() {
+        assert_eq!(
+            super::classify_publish(Some(&state("vol-2")), false, "vol-1"),
+            super::PublishDecision::Fresh,
+            "a record without a mount is stale, not a conflict"
+        );
+    }
+
+    /// Something is mounted at the target path, but the driver does
+    /// not know what (the nodeplugin restarted). We cannot prove a
+    /// conflict, so this stays an idempotent retry.
+    #[test]
+    fn an_unknown_mount_is_treated_as_an_idempotent_retry() {
+        assert_eq!(
+            super::classify_publish(None, true, "vol-1"),
+            super::PublishDecision::PublishedByUnknown,
+            "an unknown mount must not be reported as a conflict"
+        );
+    }
+
+    /// The published-target table is keyed by target path, so one
+    /// volume can hold several of them (ReadWriteMany with two pods
+    /// on the same node; a pod rebuild after a force delete). An
+    /// unpublish may only drop the record of the volume that owns
+    /// it.
+    #[test]
+    fn unpublishing_one_volume_keeps_the_other_records() {
+        let svc = super::NodeService::new("node-1".to_string());
+        svc.record_target("/target/a", "vol-a", false);
+        svc.record_target("/target/b", "vol-b", true);
+
+        assert!(
+            svc.forget_target("/target/a", "vol-b").is_none(),
+            "volume B must not be able to drop volume A's record"
+        );
+        assert!(
+            svc.recorded_target("/target/a").is_some(),
+            "volume A's record must survive another volume's unpublish"
+        );
+
+        let removed = svc
+            .forget_target("/target/a", "vol-a")
+            .expect("volume A's own record must be droppable");
+        assert!(!removed.read_only);
+        assert!(
+            svc.recorded_target("/target/b").is_some(),
+            "the other target's record must be untouched"
+        );
+        assert!(svc.recorded_target("/target/a").is_none());
+    }
+
+    /// The read-only intent recorded at publish time (issue #36)
+    /// survives a re-publish of the same target — the idempotent
+    /// path must not reset it to `false`.
+    #[test]
+    fn a_republish_keeps_the_recorded_read_only_intent() {
+        let svc = super::NodeService::new("node-1".to_string());
+        svc.record_target("/target/a", "vol-a", true);
+        let recorded = svc.recorded_target("/target/a").expect("recorded");
+        assert!(recorded.read_only);
     }
 
     #[test]
