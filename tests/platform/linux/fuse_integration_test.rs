@@ -36,6 +36,43 @@ const MINIO_ACCESS: &str = "minioadmin";
 const MINIO_SECRET: &str = "minioadmin";
 const MNTRS_BIN: &str = "./target/debug/mntrs";
 const MNTRS_MNT: &str = "/tmp/mntrs-fuse-test";
+/// Where `mntrs_mount` records the daemon's PID so the *next* test
+/// can kill it. The mount handle is deliberately leaked (the daemon is
+/// meant to outlive the test function), so without this file a dead
+/// daemon would keep holding the mountpoint.
+const MNTRS_PID_FILE: &str = "/tmp/mntrs-fuse-test.pid";
+
+/// How long `mntrs_mount` waits for the mount to show up in the
+/// kernel mount table before giving up.
+///
+/// The old code slept a fixed 5 s and checked once. The mount only
+/// appears once the FUSE handshake completes, and on a loaded CI
+/// runner that can take longer than 5 s — a fixed sleep turns a slow
+/// start into a spurious "mount did not appear in mount table"
+/// failure (it cost the `bench (fuse-integration)` job on main
+/// several times before this was made a poll).
+///
+/// 60 s matches the readiness budget the write-hang helper in this
+/// file already uses (`mount_with_cleanup`).
+const MOUNT_READY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Poll interval while waiting for the mount to appear.
+const MOUNT_READY_POLL: Duration = Duration::from_millis(250);
+
+/// How long `mntrs_mount` waits for the mount to start *serving*
+/// after it showed up in the mount table.
+///
+/// The mount entry appears as soon as `mount(2)` returns; the FUSE
+/// INIT handshake lands a moment later. This budget is separate from
+/// (and much shorter than) `MOUNT_READY_TIMEOUT` on purpose: a mount
+/// that is present but broken — a bucket that does not exist, a
+/// backend that errors out — must not burn the whole appearance
+/// budget on every test in the file.
+const MOUNT_USABLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the teardown waits for the daemon to be gone and for the
+/// mount to leave the kernel's mount table.
+const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ============================================================
 // PR #606 regression pin — write-hang tests
@@ -593,6 +630,148 @@ fn write_hang_regression_burst() {
     eprintln!("[burst] OK — {} writes in {total_elapsed:?}", results.len());
 }
 
+/// Is `MNTRS_MNT` in the kernel's mount table?
+///
+/// Reads `/proc/mounts` directly instead of running `mount(8)`: the
+/// guidance in `teardown_mount` above is that `mount(8)` can wedge
+/// when the FUSE daemon is stuck, while `/proc/mounts` is a kernel
+/// pseudo-file that always answers. The mountpoint field is compared
+/// *exactly* — a substring match would also match
+/// `/tmp/mntrs-fuse-test-cache`.
+fn is_mounted() -> bool {
+    let Some(mounts) = read_proc_mounts() else {
+        return false;
+    };
+    let canonical = std::fs::canonicalize(MNTRS_MNT).ok();
+    mounts.lines().any(|line| {
+        let Some(path) = line.split_whitespace().nth(1) else {
+            return false;
+        };
+        path == MNTRS_MNT || canonical.as_deref().and_then(|c| c.to_str()) == Some(path)
+    })
+}
+
+/// Is `pid` a live (non-zombie) process?
+///
+/// The daemon is our own child and the `Child` handle is deliberately
+/// leaked, so an exited daemon lingers as a zombie until the test
+/// binary exits. `kill -0` would still report it as alive; the state
+/// field in `/proc/<pid>/status` tells the two apart.
+fn process_is_alive(pid: &str) -> bool {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return false;
+    };
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("State:"))
+        .is_some_and(|state| !state.trim_start().starts_with('Z'))
+}
+
+/// Is `pid` an `mntrs mount` daemon for `MNTRS_MNT`?
+///
+/// Guards against killing an unrelated process that recycled the PID
+/// we recorded during an earlier run (the PID file lives in /tmp and
+/// outlives an aborted test run).
+fn is_our_daemon(pid: &str) -> bool {
+    let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let cmdline = String::from_utf8_lossy(&cmdline);
+    cmdline.contains("mntrs") && cmdline.contains(MNTRS_MNT)
+}
+
+/// Kill the daemon recorded in `MNTRS_PID_FILE`, if any, and wait for
+/// it to be gone.
+///
+/// SIGKILL on purpose: the daemon runs `fusermount3 -u <mountpoint>`
+/// from its atexit handler (`cleanup()` in `src/cmd/mount.rs`). Every
+/// test in this file mounts the *same* path, so if that handler fires
+/// after the next daemon has mounted, the old daemon tears down the
+/// new mount. SIGKILL skips the atexit handler entirely.
+fn kill_leftover_daemon() {
+    let Ok(raw) = std::fs::read_to_string(MNTRS_PID_FILE) else {
+        return;
+    };
+    let pid = raw.trim().to_string();
+    let _ = std::fs::remove_file(MNTRS_PID_FILE);
+    if pid.is_empty() || !is_our_daemon(&pid) {
+        return;
+    }
+    let _ = Command::new("kill")
+        .arg("-9")
+        .arg(&pid)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let deadline = Instant::now() + TEARDOWN_TIMEOUT;
+    while Instant::now() < deadline {
+        if !process_is_alive(&pid) {
+            break;
+        }
+        thread::sleep(MOUNT_READY_POLL);
+    }
+}
+
+/// Detach `MNTRS_MNT` from the kernel and wait until it is gone from
+/// `/proc/mounts`.
+///
+/// `fusermount3 -u` is the clean path (it closes the FUSE session
+/// properly) but it blocks forever when the daemon is wedged, so it
+/// runs under `timeout`. `umount -l` (lazy unmount) detaches at the
+/// kernel level and always succeeds — the write-hang teardown in this
+/// file already relies on it for exactly that reason.
+fn detach_mount() {
+    for _ in 0..3 {
+        if !is_mounted() {
+            return;
+        }
+        let _ = Command::new("timeout")
+            .args(["2", "fusermount3", "-u", MNTRS_MNT])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = Command::new("umount")
+            .arg("-l")
+            .arg(MNTRS_MNT)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let deadline = Instant::now() + TEARDOWN_TIMEOUT;
+        while Instant::now() < deadline {
+            if !is_mounted() {
+                return;
+            }
+            thread::sleep(MOUNT_READY_POLL);
+        }
+    }
+}
+
+/// Tear down the previous test's daemon *and* its mount, so the next
+/// test starts from a clean mountpoint.
+///
+/// Both halves matter: `mntrs mount` refuses to mount a path that is
+/// already a mount point, so a leftover mount makes the next daemon
+/// exit without mounting (the test then asserts against the *stale*
+/// mount — a false green — or against no mount at all, a false red).
+fn teardown_previous_mount() {
+    kill_leftover_daemon();
+    detach_mount();
+}
+
+/// Mount `s3://test-bucket` at `MNTRS_MNT` and wait until the mount
+/// is really usable.
+///
+/// Every test in this file mounts the same path, so the lifecycle has
+/// to be strictly serialized: the previous daemon must be dead and the
+/// previous mount must be gone before the next daemon starts.
+///
+/// The readiness wait used to be a fixed `sleep(5s)` followed by a
+/// single `mount | grep` check. On a loaded CI runner the S3 mount
+/// needed longer than 5 s and the check fired early — the
+/// `bench (fuse-integration)` job failed on main with "mntrs mount did
+/// not appear in mount table" (2026-12-21, run 50824806167). It is a
+/// poll now, and it also notices a daemon that exits early instead of
+/// waiting out the whole budget.
 fn mntrs_mount(read_only: bool) {
     let _ = Command::new("curl")
         .args([
@@ -602,10 +781,9 @@ fn mntrs_mount(read_only: bool) {
             &format!("{}/test-bucket", MINIO_ENDPOINT),
         ])
         .status();
-    let _ = Command::new("fusermount3")
-        .arg("-u")
-        .arg(MNTRS_MNT)
-        .status();
+
+    // The previous test's daemon + mount must be gone before we start.
+    teardown_previous_mount();
     let _ = std::fs::create_dir_all(MNTRS_MNT);
 
     let mut cmd = Command::new(MNTRS_BIN);
@@ -627,30 +805,73 @@ fn mntrs_mount(read_only: bool) {
     }
 
     let mut child = cmd.spawn().expect("mntrs mount failed to start");
-    thread::sleep(Duration::from_secs(5));
+    // Record the PID *before* waiting for readiness: the daemon may
+    // die during the wait, and the next test needs the PID to clean
+    // up after it.
+    let _ = std::fs::write(MNTRS_PID_FILE, child.id().to_string());
 
-    // Verify mount — use mount | grep (works even if /etc/mtab is stale)
-    let output = std::process::Command::new("mount")
-        .output()
-        .expect("mount command failed");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if !stdout.contains(MNTRS_MNT) {
-        let _ = child.kill();
-        eprintln!("mount output: {}", stdout);
-        panic!("mntrs mount did not appear in mount table");
+    // Phase 1: wait for the mount to show up in the kernel's mount
+    // table. A daemon that exits before that is a hard error — the
+    // most likely cause is `mntrs mount` refusing to mount a path
+    // that is already a mount point.
+    let mount_deadline = Instant::now() + MOUNT_READY_TIMEOUT;
+    loop {
+        if is_mounted() {
+            break;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!(
+                "mntrs mount exited with {status} before the mount appeared \
+                 in the mount table (mountpoint {MNTRS_MNT})"
+            );
+        }
+        if Instant::now() >= mount_deadline {
+            let _ = child.kill();
+            panic!(
+                "mntrs mount did not appear in the mount table within \
+                 {MOUNT_READY_TIMEOUT:?} (mountpoint {MNTRS_MNT})"
+            );
+        }
+        thread::sleep(MOUNT_READY_POLL);
     }
 
-    // Store PID for cleanup, then intentionally leak the handle
-    // (the mount daemon is meant to live past this function)
-    std::fs::write("/tmp/mntrs-fuse-test.pid", child.id().to_string()).unwrap();
+    // Phase 2: the mount entry shows up as soon as mount(2) returns;
+    // the FUSE INIT handshake lands a moment later. Probe with a
+    // bounded `ls` so the test body never gets a mount that isn't
+    // serving yet. A probe that keeps failing is *not* fatal here —
+    // the test's own assertion reports the real error.
+    let usable_deadline = Instant::now() + MOUNT_USABLE_TIMEOUT;
+    while Instant::now() < usable_deadline {
+        let usable = Command::new("timeout")
+            .args(["5", "ls", MNTRS_MNT])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if usable {
+            break;
+        }
+        thread::sleep(MOUNT_READY_POLL);
+    }
+
+    // The daemon is meant to live past this function; leak the handle
+    // so it isn't killed on drop. The PID file is the cleanup handle.
     std::mem::forget(child);
 }
 
+/// Unmount `MNTRS_MNT` and make sure the daemon behind it is gone.
 fn mntrs_unmount() {
-    let _ = Command::new("fusermount3")
-        .arg("-u")
-        .arg(MNTRS_MNT)
+    // Clean unmount first so the daemon can close its FUSE session
+    // properly (these tests mount read-only, so there is nothing to
+    // flush — but the session close releases /dev/fuse promptly).
+    let _ = Command::new("timeout")
+        .args(["2", "fusermount3", "-u", MNTRS_MNT])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status();
+    kill_leftover_daemon();
+    detach_mount();
 }
 
 // ============================================================
@@ -749,9 +970,20 @@ fn fuse_statfs_via_df() {
         .output()
         .expect("df -B1 failed");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    // Should report non-zero blocks
-    let blocks: Vec<&str> = stdout.lines().collect();
-    assert!(blocks.len() >= 2, "df should have at least 2 lines");
+    // `df` prints its two header lines on stderr-free stdout even
+    // when the mount is dead, so a line count alone is a false green:
+    // assert the command succeeded and that the mount shows up under
+    // its own name.
+    assert!(
+        output.status.success(),
+        "df -B1 failed: {:?} / stderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains("mntrs"),
+        "df should report the mntrs mount, got: {stdout}"
+    );
     mntrs_unmount();
 }
 
