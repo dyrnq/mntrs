@@ -67,6 +67,11 @@ E2E_PV_NAME="${E2E_PV_NAME:-mntrs-csi-e2e-pv}"
 E2E_PVC_NAME="${E2E_PVC_NAME:-mntrs-csi-e2e-pvc}"
 E2E_POD_NAME="${E2E_POD_NAME:-mntrs-csi-e2e}"
 E2E_VOLUME_ID="${E2E_VOLUME_ID:-e2e-vol}"
+# Key prefix used by the dynamically provisioned StorageClass (issue
+# #741). The driver's `prefix` parameter is joined between the backend
+# URL and the per-PVC path pattern, so the dynamic volume is rooted at
+# s3://<bucket>/<DYN_PREFIX>.
+DYN_PREFIX="${DYN_PREFIX:-csi-e2e-dyn}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." >/dev/null 2>&1 && pwd)"
@@ -348,6 +353,11 @@ spec:
           if c != 200: raise SystemExit(f"create bucket failed: {c}")
           c = req("PUT", "/${MINIO_BUCKET}/pre-existing.txt", b"hello from csi e2e\n")
           if c != 200: raise SystemExit(f"upload failed: {c}")
+          # The dynamically provisioned volume is rooted at
+          # s3://<bucket>/<DYN_PREFIX> (issue #741) — seed it too, so
+          # the dynamic pod sees a pre-existing file there.
+          c = req("PUT", "/${MINIO_BUCKET}/${DYN_PREFIX}/pre-existing.txt", b"hello from csi e2e\n")
+          if c != 200: raise SystemExit(f"prefixed upload failed: {c}")
           print("bucket + pre-existing.txt ready")
 EOF
 ${KUBECTL} -n "${MINIO_NAMESPACE}" wait --for=condition=Complete job/create-bucket --timeout=60s
@@ -477,6 +487,10 @@ reclaimPolicy: Delete
 volumeBindingMode: Immediate
 parameters:
   storage: "s3://${MINIO_BUCKET}"
+  # Issue #741: the prefix is joined between the backend URL and the
+  # per-PVC path pattern. Before this fix it was silently dropped and
+  # the volume was rooted at the bucket root.
+  prefix: "${DYN_PREFIX}"
   region: "us-east-1"
   endpoint: "${MINIO_ENDPOINT}"
   access-key: "${MINIO_ROOT_USER}"
@@ -514,6 +528,13 @@ log "  volumeHandle: ${PV_HANDLE}"
 [[ -n "${PV_HANDLE}" ]] || fail "dynamic PV has empty volumeHandle"
 PV_EP=$(${KUBECTL} get pv "${PV_NAME}" -o jsonpath='{.spec.csi.volumeAttributes.endpoint}')
 assert_in "dynamic PV inherited endpoint param" "9000" "${PV_EP}"
+# Issue #741: the resolved storage URL — backend + prefix — has to
+# reach the volume context. Before the fix the `prefix` parameter was
+# dropped and this URL was the bare bucket.
+PV_STORAGE=$(${KUBECTL} get pv "${PV_NAME}" -o jsonpath='{.spec.csi.volumeAttributes.storage}')
+log "  resolved storage URL: ${PV_STORAGE}"
+assert_in "dynamic PV storage URL includes the prefix" \
+    "s3://${MINIO_BUCKET}/${DYN_PREFIX}" "${PV_STORAGE}"
 
 log "  creating test pod ${DYN_POD_NAME}..."
 cat <<EOF | ${KUBECTL} apply -f -

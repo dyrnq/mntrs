@@ -3,17 +3,20 @@ kind: StorageClass
 metadata:
   name: mntrs
 provisioner: csi-mntrs
-# parameters:
-#   pathPattern: "${.PVC.namespace}/${.PVC.name}"
+parameters:
+  # Backend URL. `storage`, `storageUrl` and `storage-url` are all
+  # accepted, in that priority order.
+  storage: "s3://my-bucket"
+  # Fixed key prefix, joined between the backend URL and the path
+  # pattern. `${.PVC.namespace}` / `${.PVC.name}` are expanded.
+  prefix: "k8s-pv"
+  # Per-PVC suffix. `${.PVC.namespace}` / `${.PVC.name}` are expanded.
+  pathPattern: "${.PVC.namespace}/${.PVC.name}"
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: data-mntrs-auto
-  annotations:
-    # csi-rclone compat annotations
-    csi-mntrs/storage: "s3://my-bucket"
-    csi-mntrs/prefix: "k8s-pv/${.PVC.namespace}"
 spec:
   accessModes:
   - ReadWriteMany
