@@ -25,6 +25,13 @@
 # new backend script (gcs.sh, azblob.sh, ...) cannot be added without
 # inheriting the same contract.
 #
+# Since issue #740 the failure-path helpers (fail / pass / assert_in /
+# assert_eq / cleanup) live in ONE place — tests/e2e/common/csi-e2e-core.sh —
+# and the drivers source it. So the invariants about *those* helpers are
+# checked against the core, and the drivers are checked for the things
+# that are still theirs: they source the core, and they do not grow a
+# second copy of a helper.
+#
 # Exit codes:
 #   0  all invariants hold
 #   1  at least one invariant is violated
@@ -52,9 +59,110 @@ if [[ "${#SCRIPTS[@]}" -eq 0 ]]; then
     exit 1
 fi
 
+# ---------- the shared core ----------
+# Everything the drivers used to duplicate lives here now (issue #740).
+CORE="${REPO_ROOT}/tests/e2e/common/csi-e2e-core.sh"
+
+printf '=== csi e2e failure-path lint ===\n'
+
+if [[ ! -f "${CORE}" ]]; then
+    err "csi-e2e-core.sh: missing (${CORE}) — the drivers have nowhere to source the shared helpers from"
+    CORE=""
+fi
+
+if [[ -n "${CORE}" ]]; then
+    core_name="csi-e2e-core.sh"
+
+    # I1 — the core must parse.
+    if bash -n "${CORE}" 2>/dev/null; then
+        ok "${core_name}: syntax ok"
+    else
+        err "${core_name}: bash -n failed"
+        bash -n "${CORE}" 2>&1 || true
+    fi
+
+    # I2 — fail() must record the failure before exiting. Without this the
+    # tally printed by cleanup() is always "0 failed".
+    fail_def="$(grep -m1 -E '^fail\(\)' "${CORE}" || true)"
+    if [[ "${fail_def}" =~ FAIL=\$\(\(FAIL[[:space:]]*\+[[:space:]]*1\)\) ]]; then
+        ok "${core_name}: fail() increments the FAIL counter"
+    else
+        err "${core_name}: fail() does not increment the FAIL counter"
+    fi
+
+    # I3 — FAIL must be initialized before the first fail() *call*,
+    # otherwise `set -u` aborts on the very first failure.
+    init_line="$(grep -n -m1 -E '^FAIL=0[[:space:]]*$' "${CORE}" | cut -d: -f1)"
+    if [[ -n "${init_line}" ]]; then
+        ok "${core_name}: FAIL is initialized"
+    else
+        err "${core_name}: FAIL is never initialized"
+    fi
+
+    # The body of cleanup(), from its definition to the closing brace.
+    cleanup_body="$(awk '/^cleanup\(\)/,/^}/' "${CORE}")"
+
+    # I4 — cleanup() must honour KEEP_ON_FAIL, otherwise the CI failure
+    # dump (tests/e2e/common/csi-dump-failure.sh) finds an empty cluster.
+    if grep -q 'KEEP_ON_FAIL' <<<"${cleanup_body}" && grep -q 'exit_code' <<<"${cleanup_body}"; then
+        ok "${core_name}: cleanup() honours KEEP_ON_FAIL"
+    else
+        err "${core_name}: cleanup() does not honour KEEP_ON_FAIL"
+    fi
+
+    # I5 — cleanup() must print the tally, so a failing run (which never
+    # reaches the end-of-script summary) still reports what passed.
+    if grep -q '${PASS}' <<<"${cleanup_body}" && grep -q '${FAIL}' <<<"${cleanup_body}"; then
+        ok "${core_name}: cleanup() prints the PASS/FAIL tally"
+    else
+        err "${core_name}: cleanup() does not print the PASS/FAIL tally"
+    fi
+
+    # I6 — the EXIT trap must not be disabled unconditionally: that is
+    # what made the "keep the resources for inspection" contract dead and
+    # stopped the teardown from ever running.
+    if grep -q 'trap - EXIT' "${CORE}"; then
+        err "${core_name}: disables the EXIT trap — cleanup() never runs"
+    else
+        ok "${core_name}: EXIT trap stays armed"
+    fi
+
+    # I7 — the dead `[[ ... && $FAIL -gt 0 ]] || exit 0` tail must be
+    # gone: $FAIL was never incremented, so it always took the exit 0
+    # branch and the script could never report a test failure.
+    if grep -qE '\[\[.*FAIL.*-gt 0.*\]\].*\|\| exit 0' "${CORE}"; then
+        err "${core_name}: still uses the dead KEEP_ON_FAIL/FAIL tail guard"
+    else
+        ok "${core_name}: no dead FAIL tail guard"
+    fi
+
+    # I12 — the core must be the ONE implementation of the shared
+    # helpers. If one of them is missing here, a driver has to define
+    # it itself — which is the duplication issue #740 removes.
+    for fn in assert_in assert_eq pass fail cleanup; do
+        if grep -qE "^${fn}\(\)" "${CORE}"; then
+            ok "${core_name}: defines ${fn}()"
+        else
+            err "${core_name}: does not define ${fn}() — a driver would have to"
+        fi
+    done
+
+    # I13 — the 1 MiB check must compare the byte count. The old
+    # assertion only looked for the substring "bytes" in dd's summary
+    # line, and dd prints "0 bytes (0 bytes) copied" for an empty file
+    # too — so a mount that wrote nothing at all passed (issue #740).
+    if grep -q 'assert_eq' "${CORE}" && grep -q 'E2E_1M_BYTES' "${CORE}" \
+        && grep -q 'wc -c' "${CORE}"; then
+        ok "${core_name}: the 1M assertion compares the byte count"
+    else
+        err "${core_name}: the 1M assertion does not compare the byte count"
+    fi
+fi
+
+# ---------- the drivers ----------
 check_script() {
     local f="$1"
-    local name init_line call_line cleanup_body
+    local name core_line first_fail_call
 
     name="$(basename "${f}")"
 
@@ -66,47 +174,41 @@ check_script() {
         bash -n "${f}" 2>&1 || true
     fi
 
-    # I2 — fail() must record the failure before exiting. Without this the
-    # tally printed by cleanup() is always "0 failed".
-    fail_def="$(grep -m1 -E '^fail\(\)' "${f}" || true)"
-    if [[ "${fail_def}" =~ FAIL=\$\(\(FAIL[[:space:]]*\+[[:space:]]*1\)\) ]]; then
-        ok "${name}: fail() increments the FAIL counter"
+    # I14 — the driver must source the shared core. A driver that does
+    # not has no helpers at all (or worse, a private copy of them).
+    core_line="$(grep -n -m1 -E '^[[:space:]]*\.[[:space:]]+.*csi-e2e-core\.sh' "${f}" | cut -d: -f1)"
+    if [[ -n "${core_line}" ]]; then
+        ok "${name}: sources the shared core"
     else
-        err "${name}: fail() does not increment the FAIL counter"
+        err "${name}: does not source tests/e2e/common/csi-e2e-core.sh"
     fi
 
-    # I3 — FAIL must be initialized before the first fail() *call*,
-    # otherwise `set -u` aborts on the very first failure.
-    init_line="$(grep -n -m1 -E '^FAIL=0[[:space:]]*$' "${f}" | cut -d: -f1)"
-    call_line="$(grep -n -m1 -E '(^|[^[:alnum:]_])fail[[:space:]]+"' "${f}" | cut -d: -f1)"
-    if [[ -n "${init_line}" && -n "${call_line}" && "${init_line}" -lt "${call_line}" ]]; then
+    # I3 (driver half) — the first fail() call must come after the core
+    # was sourced, because FAIL=0 is set there.
+    first_fail_call="$(grep -n -m1 -E '(^|[^[:alnum:]_])fail[[:space:]]+"' "${f}" | cut -d: -f1)"
+    if [[ -n "${core_line}" && -n "${first_fail_call}" && "${core_line}" -lt "${first_fail_call}" ]]; then
         ok "${name}: FAIL is initialized before the first fail() call"
     else
-        err "${name}: FAIL is not initialized before the first fail() call (init=${init_line:-none} call=${call_line:-none})"
+        err "${name}: FAIL is not initialized before the first fail() call (core=${core_line:-none} call=${first_fail_call:-none})"
     fi
 
-    # The body of cleanup(), from its definition to the closing brace.
-    cleanup_body="$(awk '/^cleanup\(\)/,/^}/' "${f}")"
-
-    # I4 — cleanup() must honour KEEP_ON_FAIL, otherwise the CI failure
-    # dump (tests/e2e/common/csi-dump-failure.sh) finds an empty cluster.
-    if grep -q 'KEEP_ON_FAIL' <<<"${cleanup_body}" && grep -q 'exit_code' <<<"${cleanup_body}"; then
-        ok "${name}: cleanup() honours KEEP_ON_FAIL"
+    # I15 — the driver must NOT define a helper of its own. A second
+    # implementation of assert_in / pass / fail / cleanup is exactly the
+    # duplication issue #740 removes.
+    if grep -nE '^(assert_in|assert_eq|pass|fail|cleanup)\(\)' "${f}" >/dev/null; then
+        err "${name}: defines its own assert_in/assert_eq/pass/fail/cleanup — the shared core is the only implementation"
     else
-        err "${name}: cleanup() does not honour KEEP_ON_FAIL"
+        ok "${name}: no second implementation of the shared helpers"
     fi
 
-    # I5 — cleanup() must print the tally, so a failing run (which never
-    # reaches the end-of-script summary) still reports what passed.
-    if grep -q '${PASS}' <<<"${cleanup_body}" && grep -q '${FAIL}' <<<"${cleanup_body}"; then
-        ok "${name}: cleanup() prints the PASS/FAIL tally"
+    # I16 — the driver must not inline the vacuous 1M check.
+    if grep -q 'assert_in "1M random write+read" "bytes"' "${f}"; then
+        err "${name}: still asserts the 1M write by looking for the substring 'bytes'"
     else
-        err "${name}: cleanup() does not print the PASS/FAIL tally"
+        ok "${name}: no inline 1M substring assertion"
     fi
 
-    # I6 — the EXIT trap must not be disabled unconditionally: that is
-    # what made the "keep the resources for inspection" contract dead and
-    # stopped the teardown from ever running.
+    # I6 — the EXIT trap must not be disabled unconditionally.
     if grep -q 'trap - EXIT' "${f}"; then
         err "${name}: disables the EXIT trap — cleanup() never runs"
     else
@@ -123,7 +225,6 @@ check_script() {
     fi
 }
 
-printf '=== csi e2e failure-path lint ===\n'
 for f in "${SCRIPTS[@]}"; do
     check_script "${f}"
 done

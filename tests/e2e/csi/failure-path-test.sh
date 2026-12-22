@@ -16,11 +16,15 @@
 #   * ... unless KEEP_ON_FAIL=1, in which case nothing is deleted, so the
 #     CI failure dump (tests/e2e/common/csi-dump-failure.sh) still finds
 #     the nodeplugin logs.
+#   * the driver's own teardown hook (csi_e2e_cleanup_backend) runs as
+#     part of cleanup().
 #
 # No cluster required: `kubectl` is replaced by a stub that records every
-# invocation, and the helpers/cleanup/tail are extracted from the real
-# scripts rather than copied — so the test cannot drift from the code it
-# is testing.
+# invocation, and the shared helpers/cleanup are *sourced* from the real
+# csi-e2e-core.sh rather than copied — so the test cannot drift from the
+# code it is testing. Since issue #740 the helpers live in that one
+# shared core, so the test sources it and only extracts what is still
+# the driver's own: its cleanup hook and its summary tail.
 #
 # Exit codes:
 #   0  all assertions hold
@@ -29,10 +33,20 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." >/dev/null 2>&1 && pwd)"
+CORE="${REPO_ROOT}/tests/e2e/common/csi-e2e-core.sh"
 
 ERRORS=0
 err() { printf '\033[1;31m[FAIL]\033[0m %s\n' "$*" >&2; ERRORS=$((ERRORS + 1)); }
 ok()  { printf '\033[1;32m[ OK ]\033[0m %s\n' "$*"; }
+
+# The namespace the s3 driver owns; its cleanup hook must tear it down.
+MINIO_NAMESPACE=minio
+
+if [[ ! -f "${CORE}" ]]; then
+    err "the shared core ${CORE} does not exist"
+    exit 1
+fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/csi-failpath.XXXXXX")"
 STUB_BIN="${WORK}/bin"
@@ -47,11 +61,11 @@ exit 0
 STUB
 chmod +x "${STUB_BIN}/kubectl"
 
-# Extract the helpers + cleanup() + the EXIT trap from a real script.
-# Sourcing the *actual* text is the point: a copy would let the test
-# pass while the script regressed.
-extract_core() {
-    sed -n '/^# ---------- helpers ----------$/,/^trap cleanup EXIT$/p' "$1"
+# Extract the driver's own cleanup hook. It is the only part of the
+# teardown that is still the driver's own (the shared part lives in
+# csi-e2e-core.sh). An empty result means the driver has no hook.
+extract_cleanup_hook() {
+    sed -n '/^csi_e2e_cleanup_backend()/,/^}/p' "$1"
 }
 
 # Extract the summary/tail block (the last phase of every script).
@@ -77,11 +91,17 @@ write_driver() {
         echo 'MINIO_BUCKET=test-bucket'
         echo 'DYN_SC_NAME=test-sc'
         echo 'DYN_PVC_NAME=test-dyn-pvc'
+        echo 'DYN_POD_NAME=test-dyn-pod'
+        echo 'DYN_POD_NAME_2=test-dyn-pod-2'
         echo 'DEPLOY_DIR=""'
         echo 'SKIP_DEPLOY=1'
         echo 'KEEP_MINIO=1'
         echo "KEEP_ON_FAIL=\"${keep_on_fail}\""
-        extract_core "${target}"
+        # The driver's own hook, if it has one.
+        extract_cleanup_hook "${target}"
+        # The shared helpers + cleanup(), from the real core.
+        echo ". \"${CORE}\""
+        echo 'trap cleanup EXIT'
         echo 'fail "boom" 2'
     } > "${out}"
     chmod +x "${out}"
@@ -103,8 +123,9 @@ write_tail_driver() {
 
 check_script() {
     local target="$1"
-    local name driver out rc
+    local name driver out rc hook
     name="$(basename "${target}")"
+    hook="$(extract_cleanup_hook "${target}")"
 
     # --- 1. fail() aborts with exit code 2 and the tally counts it ---
     driver="${WORK}/${name}.fail.driver"
@@ -137,6 +158,17 @@ check_script() {
         ok "${name}: cleanup() tears the cluster down when KEEP_ON_FAIL is unset"
     else
         err "${name}: cleanup() did not delete anything — the teardown never ran"
+    fi
+
+    # --- 2b. the driver's own cleanup hook runs too ---
+    if [[ -n "${hook}" ]]; then
+        # The hook owns the driver's own resources (the MinIO job and
+        # namespace for s3.sh); its teardown must show up in the log.
+        if grep -q "${MINIO_NAMESPACE}" "${WORK}/${name}.kubectl.log"; then
+            ok "${name}: the driver's own cleanup hook ran"
+        else
+            err "${name}: the driver's cleanup hook did not run"
+        fi
     fi
 
     # --- 3. with KEEP_ON_FAIL=1 nothing is deleted ---
