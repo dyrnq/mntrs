@@ -77,6 +77,14 @@ jobs:
 
       - name: Run FUSE integration tests
         if: matrix.mode == 'fuse-integration'
+        # RUST_LOG=info makes the `mntrs mount` daemon's own log
+        # visible in the job log. Without it the daemon is silent
+        # (tracing's default filter is ERROR), so a mount that never
+        # shows up in the mount table leaves nothing to diagnose —
+        # which is exactly what happened on 2026-12-21 (run
+        # 50824806167), where the only clue was the panic message.
+        env:
+          RUST_LOG: info
         run: cargo test --test platform_linux_fuse_integration_test -- --test-threads=1 --nocapture
 
       - name: Setup rclone
