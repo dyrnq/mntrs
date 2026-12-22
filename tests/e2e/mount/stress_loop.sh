@@ -39,24 +39,31 @@ echo
 # Invoke the single-run script with ITERATIONS=N. It does its
 # own per-iter setup/teardown, accumulates pass/fail counts,
 # and prints a summary.
-"$SCRIPT_DIR/memory_stress.sh" "$BIN" "$MP" "$CACHE_DIR" "$ITERATIONS"
-RC=$?
+#
+# The summary is captured to a temp file so the verdict can be
+# derived from THIS run's output. Pre-fix the harness threw the
+# N-iteration output away and re-ran a *single* extra iteration
+# to get a "Result:" line — a ~2% detection rate for a failure
+# the loop had already found (the CI memory-stress-loop job went
+# green on a run where 3/50 iterations failed).
+OUT="$(mktemp "${TMPDIR:-/tmp}/mntrs-stress-loop.XXXXXX")"
+trap 'rm -f "$OUT"' EXIT
 
-# memory_stress.sh always exits 0 (its job is to print the
-# summary). We turn the summary into the real exit code here.
-if [ $RC -ne 0 ]; then
-    exit $RC
-fi
+"$SCRIPT_DIR/memory_stress.sh" "$BIN" "$MP" "$CACHE_DIR" "$ITERATIONS" | tee "$OUT"
+RC=${PIPESTATUS[0]}
 
-# Parse the final summary line. We can't rely on $? from
-# the single-run script for the exit code because it has
-# its own per-iter error handling — see its comment.
-# Instead, re-run a final tail-of-output check:
-#   If the last "Result:" line says 0 fail, we're good.
-last=$(grep "^Result:" <("$SCRIPT_DIR/memory_stress.sh" "$BIN" "$MP" "$CACHE_DIR" 1) 2>/dev/null | tail -1)
+# The verdict comes from the summary line of the run that
+# actually executed the N iterations.
+last=$(grep "^Result:" "$OUT" 2>/dev/null | tail -1)
 if [ -z "$last" ]; then
-    # Fall back: re-parse from the most recent run
-    last="unknown"
+    echo
+    echo "stress_loop: no 'Result:' summary line in the output — treating as failure"
+    exit 1
+fi
+if [ "$RC" -ne 0 ]; then
+    echo
+    echo "stress_loop: memory_stress.sh exited $RC"
+    exit "$RC"
 fi
 if echo "$last" | grep -q "/ 0 fail"; then
     echo

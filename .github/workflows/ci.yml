@@ -276,6 +276,17 @@ jobs:
         if: matrix.task == 'test'
         run: cargo test --release --package mntrs --test issue_583_write_ab
 
+      # Issue #18 follow-up: the memory backend has no server-side
+      # rename, so `rename` falls back to read+write+delete and
+      # raced the writeback worker — the rename deleted the source
+      # on the backend and the queued upload put it back (the
+      # `memory-stress-loop` job's `::error::rename src still
+      # exists`). The regression needs the writeback worker, so it
+      # lives in an integration test (not `--lib`).
+      - name: Test (rename/writeback race regression)
+        if: matrix.task == 'test'
+        run: cargo test --package mntrs --test issue_18_rename_writeback
+
       - name: Clippy
         if: matrix.task == 'clippy'
         run: cargo clippy --workspace --all-targets -- -D warnings
