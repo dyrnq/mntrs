@@ -847,7 +847,14 @@ pub struct MntrsFs {
     /// task could land at the backend after the
     /// newer one (out-of-order writes from the
     /// user's perspective).
-    writeback_pending: std::sync::Arc<dashmap::DashSet<String>>,
+    /// Issue #18 follow-up: the value is the *token* of the
+    /// task that owns the path (not a unit type). The token
+    /// lets the writeback worker detect that a queued task was
+    /// invalidated — a delete / rename-away removes the entry,
+    /// so a task whose token no longer matches is stale and must
+    /// not upload (it would resurrect a file the user already
+    /// removed).
+    writeback_pending: std::sync::Arc<dashmap::DashMap<String, u64>>,
 
     /// Issue #670: off-mode per-path pending write buffers.
     ///
@@ -1812,6 +1819,134 @@ impl MntrsFs {
         // will eventually pick up the task even if our wait
         // window is longer than the batch period.
         wait.min(self.write_back_delay)
+    }
+
+    /// Claim the writeback slot for `path` and return the token
+    /// that identifies this writeback.
+    ///
+    /// `None` means a writeback for the path is already in
+    /// flight — the caller skips the enqueue (issue #38's dedup:
+    /// the in-flight task compares the uploaded bytes against the
+    /// local copy after the upload and re-uploads when the content
+    /// moved on, so the newer bytes are not lost).
+    ///
+    /// Issue #18 follow-up: the token identifies *which* task owns
+    /// the path. A delete (unlink) or a rename-away removes the
+    /// entry, which invalidates every task queued for that path.
+    /// The worker compares the token it captured at enqueue time
+    /// with the map's current value before uploading and drops the
+    /// stale task — without that, a queued upload would put the
+    /// file back into the backend after the user deleted (or
+    /// renamed) it.
+    fn claim_writeback_slot(&self, path: &str) -> Option<u64> {
+        let token = crate::writeback::next_writeback_token();
+        match self.writeback_pending.entry(path.to_string()) {
+            dashmap::mapref::entry::Entry::Occupied(_) => None,
+            dashmap::mapref::entry::Entry::Vacant(slot) => {
+                slot.insert(token);
+                Some(token)
+            }
+        }
+    }
+
+    /// Release the writeback slot for `path` — but only if it is
+    /// still owned by `token`.
+    ///
+    /// Used by the enqueue sites when the send to the worker
+    /// failed: the slot must not stay claimed, or the path would
+    /// never get a writeback again (issue #38's dedup would
+    /// suppress every future enqueue for it).
+    fn release_writeback_slot(&self, path: &str, token: u64) {
+        crate::writeback::drop_pending_token(&self.writeback_pending, path, token);
+    }
+
+    /// The local copy of `path` for a rename: `(bytes, is_dirty)`.
+    ///
+    /// `is_dirty` means the local copy holds bytes the backend
+    /// does not have yet — the local copy is then authoritative
+    /// and must be the rename payload.
+    ///
+    /// * off mode: the per-path RAM buffer (there is no cache
+    ///   file at all — the buffer is the only local copy);
+    /// * disk modes: the cache file, with the `.dirty` sidecar
+    ///   as the "not uploaded yet" marker.
+    ///
+    /// The backend's copy is NOT authoritative: `create()` writes
+    /// a 0-byte placeholder object, so a file whose writeback
+    /// hasn't landed yet is 0 bytes on the backend. Copying that
+    /// placeholder would silently truncate the renamed file.
+    fn local_rename_payload(&self, path: &str) -> (Vec<u8>, bool) {
+        if !self.cache_mode.disk_write_buffer() {
+            let Some(entry) = self.off_mode_buffers.get(path) else {
+                return (Vec::new(), false);
+            };
+            let buf = entry.value().clone();
+            let bytes = buf.data.lock().map(|d| d.clone()).unwrap_or_default();
+            let dirty = buf.dirty.load(std::sync::atomic::Ordering::SeqCst);
+            return (bytes, dirty);
+        }
+        let cpath = crate::write_buffer_path(&self.cache_dir, path);
+        let dirty = cpath.with_extension("dirty").exists();
+        let bytes = std::fs::read(&cpath).unwrap_or_default();
+        (bytes, dirty)
+    }
+
+    /// Re-enqueue a writeback that a rename cancelled.
+    ///
+    /// The rename releases the source's pending writeback slot
+    /// before it touches the backend (so a queued upload can't
+    /// resurrect the source after the backend moved it). If the
+    /// rename itself failed, the source is untouched and its
+    /// content still has to reach the backend — put the upload
+    /// back.
+    fn requeue_cancelled_writeback(
+        &self,
+        path: &str,
+        payload: &[u8],
+        local_dirty: bool,
+        cancelled: bool,
+    ) {
+        // Only re-enqueue when we actually cancelled something
+        // AND there were bytes the backend hadn't seen. Re-
+        // enqueueing an upload that never existed would push a
+        // possibly stale cache file to the backend.
+        if !cancelled || !local_dirty {
+            return;
+        }
+        let Some(tx) = self.writeback_sender.get() else {
+            return;
+        };
+        let Some(token) = self.claim_writeback_slot(path) else {
+            return;
+        };
+        let in_memory_payload = if self.cache_mode.disk_write_buffer() {
+            // Disk modes: the worker reads the cache file.
+            None
+        } else {
+            Some(bytes::Bytes::copy_from_slice(payload))
+        };
+        let task = WritebackTask {
+            ino: self
+                .find_ino_by_path(path)
+                .unwrap_or(crate::INO_RECOVERY_SENTINEL),
+            remote_path: path.to_string(),
+            write_buffer_path: crate::write_buffer_path(&self.cache_dir, path),
+            in_memory_payload,
+            delete_cache_on_success: self.cache_mode.delete_cache_on_success(),
+            retry_cycle: 0,
+            per_task_delay: Duration::ZERO,
+            buffer_size: self.buffer_size,
+            token,
+        };
+        if let Err(e) = tx.send(task) {
+            tracing::warn!(
+                path = %path,
+                error = %e,
+                "rename: re-enqueue of the cancelled writeback failed; \
+                 .dirty sidecar keeps the content recoverable on the next mount"
+            );
+            self.release_writeback_slot(path, token);
+        }
     }
 
     /// Issue #592 (`--vfs-refresh`): spawn a background
@@ -5939,7 +6074,7 @@ impl CoreFilesystem for MntrsFs {
             if cpath.exists() {
                 register_pending_writeback(&cpath);
                 if let Some(tx) = self.writeback_sender.get()
-                    && self.writeback_pending.insert((*path).to_string())
+                    && let Some(token) = self.claim_writeback_slot(&path)
                 {
                     // Issue #202: small files skip the 5s delay
                     // queue (per_task_writeback_delay returns
@@ -5980,6 +6115,11 @@ impl CoreFilesystem for MntrsFs {
                         per_task_delay: delay,
                         // Issue #595: forward upload chunk size.
                         buffer_size: self.buffer_size,
+                        // Issue #18 follow-up: the token that
+                        // proves this task owns the path. A
+                        // delete / rename-away releases the slot
+                        // and invalidates the task.
+                        token,
                     };
                     if let Err(e) = tx.send(task) {
                         tracing::warn!(
@@ -5988,7 +6128,7 @@ impl CoreFilesystem for MntrsFs {
                             "write: writeback enqueue failed; \
                              .dirty sidecar will recover on next mount"
                         );
-                        self.writeback_pending.remove(&*path);
+                        self.release_writeback_slot(&path, token);
                     }
                 }
             }
@@ -6452,7 +6592,7 @@ impl CoreFilesystem for MntrsFs {
                     // upload, so a stale "in flight" entry
                     // is also protected by the next-mount
                     // recovery path.
-                    if self.writeback_pending.insert((*path).to_string()) {
+                    if let Some(token) = self.claim_writeback_slot(&path) {
                         // Issue #202: per-task delay based on
                         // inodes.size vs writeback_immediate_threshold.
                         // Small files skip the 5s delay queue
@@ -6475,11 +6615,14 @@ impl CoreFilesystem for MntrsFs {
                             per_task_delay: delay,
                             // Issue #595: forward upload chunk size.
                             buffer_size: self.buffer_size,
+                            // Issue #18 follow-up: the ownership
+                            // token — see `claim_writeback_slot`.
+                            token,
                         }) {
-                            // Send failed — back out the
-                            // pending insert so the next
+                            // Send failed — release the
+                            // pending slot so the next
                             // flush can retry.
-                            self.writeback_pending.remove(&*path);
+                            self.release_writeback_slot(&path, token);
                             tracing::warn!(
                                 path=%path,
                                 error=%e,
@@ -6744,7 +6887,7 @@ impl CoreFilesystem for MntrsFs {
                     // file when there's a write between
                     // them); the pending-set check is
                     // identical to the flush handler.
-                    if self.writeback_pending.insert((*path).to_string()) {
+                    if let Some(token) = self.claim_writeback_slot(path) {
                         // Issue #202: per-task delay mirrors the
                         // flush handler above. See the per_task_
                         // writeback_delay doc comment for the
@@ -6771,8 +6914,11 @@ impl CoreFilesystem for MntrsFs {
                             per_task_delay: delay,
                             // Issue #595: forward upload chunk size.
                             buffer_size: self.buffer_size,
+                            // Issue #18 follow-up: the ownership
+                            // token — see `claim_writeback_slot`.
+                            token,
                         }) {
-                            self.writeback_pending.remove(&**path);
+                            self.release_writeback_slot(path, token);
                             tracing::warn!(
                                 path=%path,
                                 error=%e,
@@ -7584,6 +7730,39 @@ impl CoreFilesystem for MntrsFs {
         // The FUSE thread is unblocked; the batcher's worker
         // dispatches real multi-key requests while the kernel
         // keeps firing unlink callbacks.
+        // Issue #18 follow-up: cancel the queued writeback for this
+        // path BEFORE the backend delete.
+        //
+        // Releasing the pending slot invalidates the token the
+        // queued task captured, so the writeback worker drops
+        // that task instead of uploading the bytes after the
+        // delete — which would resurrect the file.
+        //
+        // The ordering matters. A backend delete that lands
+        // first and an upload that lands after it leaves the
+        // file back in the backend, and the user already saw
+        // `rm` succeed. Releasing the slot first closes that
+        // window for every task that has not been dequeued yet
+        // (the worker re-checks the token right before the
+        // upload too).
+        //
+        // Issue #670: off mode keeps the not-yet-uploaded bytes
+        // in RAM — there is no cache file to remove, so the
+        // buffer must be dropped here. The worker that would
+        // normally free it after the upload is the very task we
+        // just cancelled.
+        let was_dirty = self.writeback_pending.remove(full_path.as_str()).is_some();
+        self.off_mode_buffers.remove(full_path.as_str());
+        if was_dirty {
+            // .dirty sidecar lives next to the cache file
+            // per writeback.rs:84.
+            let dirty_path = cpath.with_extension("dirty");
+            let _ = std::fs::remove_file(&dirty_path);
+            tracing::debug!(
+                path = %full_path,
+                "unlink: dropped pending writeback (dirty cache)"
+            );
+        }
         let _t1 = std::time::Instant::now();
         let delete_result = if let Some(rx) = self.enqueue_backend_delete(&full_path) {
             // Write-behind: insert tombstone, drop receiver,
@@ -7616,28 +7795,18 @@ impl CoreFilesystem for MntrsFs {
         // Issue #341 specifics: a file still in the dirty
         // write-back cache (path written via the mount but
         // the upload hasn't fired yet) lands here with
-        // `op.delete` returning NotFound. Dropping the
-        // `writeback_pending` entry + `.dirty` sidecar
-        // below cancels the upload — without this, the
-        // worker would upload the cached bytes seconds
-        // later and the file reappears in the backend
+        // `op.delete` returning NotFound. The pending-slot
+        // release + `.dirty` sidecar removal happen BEFORE
+        // the backend delete (see the issue #18 follow-up
+        // block above) — that cancels the upload, so the
+        // worker doesn't upload the cached bytes seconds
+        // later and the file doesn't reappear in the backend
         // after the user already saw the delete complete.
         //
         // A worker that has already begun reading bytes
         // from `cpath` will complete — the race window is
         // bounded to bytes already buffered in the upload
         // task at the moment unlink fires.
-        let was_dirty = self.writeback_pending.remove(full_path.as_str()).is_some();
-        if was_dirty {
-            // .dirty sidecar lives next to the cache file
-            // per writeback.rs:84.
-            let dirty_path = cpath.with_extension("dirty");
-            let _ = std::fs::remove_file(&dirty_path);
-            tracing::debug!(
-                path = %full_path,
-                "unlink: dropped pending writeback (dirty cache)"
-            );
-        }
         let _ = std::fs::remove_file(&cpath);
         let _t3 = std::time::Instant::now();
         // Clean block-level cache entries (disk + index).
@@ -9134,6 +9303,38 @@ impl MntrsFs {
                  cache file already migrated) and would otherwise fail with NotFound."
             );
         }
+        // Issue #18 follow-up: capture the source's local copy and
+        // release its pending writeback BEFORE the backend
+        // rename touches it.
+        //
+        // Two reasons:
+        //
+        //  1. The payload. The backend's copy of the source is
+        //     not authoritative: off mode keeps the
+        //     not-yet-uploaded bytes in the per-path RAM
+        //     buffer, the disk modes keep them in the cache
+        //     file until the writeback uploads them, and the
+        //     backend still holds the 0-byte placeholder that
+        //     `create()` wrote. Copying the backend's copy
+        //     would silently truncate the renamed file.
+        //
+        //  2. The resurrection. A queued writeback for the
+        //     source would upload the source's bytes AFTER
+        //     the rename moved (or deleted) it, putting the
+        //     source back into the backend. The CI
+        //     `memory-stress-loop` job saw
+        //     `::error::rename src still exists` in ~6% of
+        //     its iterations because of exactly this race.
+        //
+        // The cancellation is undone below if the rename
+        // itself fails (the source is then untouched and its
+        // content still has to reach the backend).
+        let (local_payload, local_dirty) = self.local_rename_payload(&src);
+        // The async block below consumes the payload; keep the
+        // original around for the failure path (which re-enqueues
+        // the cancelled writeback).
+        let payload_for_rename = local_payload.clone();
+        let cancelled_pending = self.writeback_pending.remove(src.as_str()).is_some();
         let backend_result: Result<bool, std::io::Error> = if orphan_fast_path {
             // Skip the backend block entirely. The post-do_rename
             // block below will run (no-op for cache migration
@@ -9274,79 +9475,29 @@ impl MntrsFs {
                             // proceeds normally. This is the
                             // common case for both (a) and (b)
                             // when a cache file is present.
-                            let bytes = match op.read(&src_clone).await {
-                                Ok(b) => b.to_vec(),
+                            // Issue #18 follow-up: pick the payload.
+                            //
+                            // The backend's copy of the source is NOT
+                            // authoritative: `create()` writes a
+                            // 0-byte placeholder object, and the real
+                            // bytes may still be in the off-mode RAM
+                            // buffer or in the cache file. Prefer the
+                            // local copy whenever it holds bytes the
+                            // backend hasn't seen yet — otherwise the
+                            // renamed file lands on the backend empty.
+                            let backend_bytes: Option<Vec<u8>> = match op.read(&src_clone).await {
+                                Ok(b) => Some(b.to_vec()),
                                 Err(read_err)
                                     if read_err.kind()
                                         == opendal::ErrorKind::NotFound =>
                                 {
-                                    // Issue #614 v6: source is
-                                    // missing from the backend.
-                                    // Check for a local cache
-                                    // file (writeback-not-flushed
-                                    // race). If present, use it
-                                    // as the rename payload. If
-                                    // absent, the source really
-                                    // doesn't exist (POSIX
-                                    // rename(non-existent, dst) →
-                                    // ENOENT) — but on WinFSP
-                                    // returning STATUS_OBJECT_NAME_NOT_FOUND
-                                    // here causes PowerShell
-                                    // MoveFileEx to fail the
-                                    // whole Move-Item. The v6
-                                    // behaviour for the
-                                    // genuinely-missing case
-                                    // matches #197: return
-                                    // NotFound and let the
-                                    // kernel surface it.
-                                    let cpath_src = crate::write_buffer_path(&self.cache_dir, &src_clone);
-                                    match std::fs::read(&cpath_src) {
-                                        Ok(cached) => {
-                                            tracing::warn!(
-                                                src = %src_clone,
-                                                cache_bytes = cached.len(),
-                                                "rename fallback stage-2: op.read returned NotFound; \
-                                                 falling back to local cache file (issue #614 v6; \
-                                                 writeback not yet flushed)"
-                                            );
-                                            cached
-                                        }
-                                        Err(fs_err) if fs_err.kind() == std::io::ErrorKind::NotFound => {
-                                            // No cache file either
-                                            // — source genuinely
-                                            // doesn't exist. POSIX
-                                            // rename(non-existent,
-                                            // dst) requires ENOENT.
-                                            // #197: return Err so
-                                            // fn rename propagates
-                                            // to FUSE instead of
-                                            // silently succeeding.
-                                            // The kernel will
-                                            // surface
-                                            // STATUS_OBJECT_NAME_NOT_FOUND
-                                            // for this rename
-                                            // retry; PowerShell's
-                                            // MoveFileEx ignores
-                                            // the retry failure
-                                            // once the original
-                                            // rename succeeded,
-                                            // so this is a benign
-                                            // error code for the
-                                            // Move-Item-1M case.
-                                            return Err(std::io::Error::new(
-                                                std::io::ErrorKind::NotFound,
-                                                format!("rename source not found: {}", src_clone),
-                                            ));
-                                        }
-                                        Err(fs_err) => {
-                                            tracing::error!(
-                                                src = %src_clone, error = %fs_err,
-                                                "rename fallback stage-2: cache-file read failed, \
-                                                 keeping source intact (issue #614 v6)"
-                                            );
-                                            return Ok(false);
-                                        }
-                                    }
+                                    // Issue #614 v6: the source is
+                                    // missing from the backend. It may
+                                    // still exist locally (the writeback
+                                    // hasn't flushed yet) — the local
+                                    // copy captured above covers that
+                                    // case.
+                                    None
                                 }
                                 Err(read_err) => {
                                     tracing::error!(
@@ -9356,6 +9507,36 @@ impl MntrsFs {
                                     return Ok(false);
                                 }
                             };
+                            let backend_missing = backend_bytes.is_none();
+                            let bytes = if local_dirty && !payload_for_rename.is_empty() {
+                                // The local copy has bytes the backend
+                                // doesn't — it is the authoritative
+                                // version of the file.
+                                payload_for_rename.clone()
+                            } else {
+                                match backend_bytes {
+                                    Some(b) if !b.is_empty() => b,
+                                    _ => payload_for_rename.clone(),
+                                }
+                            };
+                            if bytes.is_empty() && backend_missing {
+                                // Neither the backend nor the local copy
+                                // has the source — POSIX
+                                // rename(non-existent, dst) requires
+                                // ENOENT. #197: return Err so fn rename
+                                // propagates to FUSE instead of silently
+                                // succeeding. The kernel will surface
+                                // STATUS_OBJECT_NAME_NOT_FOUND for this
+                                // rename retry; PowerShell's MoveFileEx
+                                // ignores the retry failure once the
+                                // original rename succeeded, so this is a
+                                // benign error code for the Move-Item-1M
+                                // case.
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::NotFound,
+                                    format!("rename source not found: {}", src_clone),
+                                ));
+                            }
                             // Issue #614 v5: keep an extra
                             // copy so the AlreadyExists-retry
                             // path below can re-write the
@@ -9498,9 +9679,44 @@ impl MntrsFs {
         })
         };
         match backend_result {
-            Ok(true) => {}
-            Ok(false) => return Ok(()),
-            Err(io_err) => return Err(io_err),
+            Ok(true) => {
+                // Issue #18 follow-up: the destination is now
+                // authoritative on the backend (the rename wrote
+                // the source's content there). A queued writeback
+                // for the destination would upload the
+                // destination's OLD content afterwards and undo
+                // the rename — release its slot too.
+                self.writeback_pending.remove(dst.as_str());
+                // The source no longer exists; its local copy
+                // moved to the destination (which the backend now
+                // holds). Drop both buffers so the deleted
+                // source's bytes don't linger in RAM and so the
+                // read path serves the backend's version of the
+                // destination.
+                self.off_mode_buffers.remove(src.as_str());
+                self.off_mode_buffers.remove(dst.as_str());
+            }
+            Ok(false) => {
+                // The rename failed: the source is untouched, so
+                // its content still has to reach the backend.
+                // Put back the writeback we cancelled above.
+                self.requeue_cancelled_writeback(
+                    &src,
+                    &local_payload,
+                    local_dirty,
+                    cancelled_pending,
+                );
+                return Ok(());
+            }
+            Err(io_err) => {
+                self.requeue_cancelled_writeback(
+                    &src,
+                    &local_payload,
+                    local_dirty,
+                    cancelled_pending,
+                );
+                return Err(io_err);
+            }
         }
         // Migrate cache file
         let cpath_src = crate::write_buffer_path(&self.cache_dir, &src);
@@ -9776,7 +9992,7 @@ pub fn new_test_fs_with_mode(
         concurrent_deleter: std::sync::OnceLock::new(),
         #[cfg(not(windows))]
         fuse_notifier: std::sync::OnceLock::new(),
-        writeback_pending: Arc::new(dashmap::DashSet::new()),
+        writeback_pending: Arc::new(dashmap::DashMap::new()),
         // Issue #670: off-mode pending write buffers. Empty in
         // the disk-backed modes; populated by the off-mode
         // open/create paths.

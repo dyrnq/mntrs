@@ -52,7 +52,7 @@ struct Harness {
     // post-upload `drop_block_cache_for_path` reads through this.
     #[allow(dead_code)]
     disk_cache_index: Arc<dashmap::DashMap<mntrs::util::CacheKey, (u64, std::time::Instant)>>,
-    writeback_pending: Arc<dashmap::DashSet<String>>,
+    writeback_pending: Arc<dashmap::DashMap<String, u64>>,
     cache_dir: PathBuf,
     sender: writeback::Sender,
     handle: tokio::task::JoinHandle<()>,
@@ -76,7 +76,8 @@ impl Harness {
         let op = Arc::new(Operator::new(Memory::default()).unwrap());
         let inodes: Inodes = Arc::new(dashmap::DashMap::new());
         let disk_cache_index: Arc<dashmap::DashMap<_, _>> = Arc::new(dashmap::DashMap::new());
-        let writeback_pending: Arc<dashmap::DashSet<_>> = Arc::new(dashmap::DashSet::new());
+        let writeback_pending: Arc<dashmap::DashMap<String, u64>> =
+            Arc::new(dashmap::DashMap::new());
         let cache_dir = scratch_dir(label);
 
         // Use a tiny write-back delay so tests run fast.
@@ -105,6 +106,20 @@ impl Harness {
         }
     }
 
+    /// Claim the pending slot for `remote` and return the token
+    /// that identifies this writeback (issue #18 follow-up).
+    ///
+    /// The worker drops a task whose token no longer matches the
+    /// map — a delete / rename-away releases the slot, which
+    /// invalidates every queued task for that path. Tests that
+    /// enqueue by hand must claim the slot first, exactly like
+    /// `MntrsFs::claim_writeback_slot` does on the real path.
+    fn claim(&self, remote: &str) -> u64 {
+        let token = writeback::next_writeback_token();
+        self.writeback_pending.insert(remote.to_string(), token);
+        token
+    }
+
     /// Write `content` to a cache file and create the `.dirty` sidecar.
     /// Returns the cache path + the .dirty path.
     fn stage_file(&self, name: &str, content: &[u8]) -> (PathBuf, PathBuf) {
@@ -120,6 +135,9 @@ impl Harness {
     /// path (issue #202); pass the harness default (100 ms) to
     /// test the uniform-delay fallback path.
     fn enqueue(&self, ino: u64, remote: &str, write_buffer_path: PathBuf, delay: Duration) {
+        // Issue #18 follow-up: claim the pending slot first —
+        // the worker drops tasks whose token was invalidated.
+        let token = self.claim(remote);
         self.sender
             .send(WritebackTask {
                 ino,
@@ -136,6 +154,7 @@ impl Harness {
                 // Tests don't assert on chunk; they only need
                 // the upload to succeed.
                 buffer_size: 16 * 1024 * 1024,
+                token,
             })
             .unwrap();
     }
@@ -322,8 +341,7 @@ fn writeback_pending_set_cleared_after_upload() {
     let (write_buffer_path, dirty) = h.stage_file("pending.bin", b"x");
 
     // Mimic flush/release inserting into writeback_pending
-    h.writeback_pending
-        .insert("/remote/pending.bin".to_string());
+    h.claim("/remote/pending.bin");
 
     h.enqueue_default(50, "/remote/pending.bin", write_buffer_path);
 
@@ -376,6 +394,8 @@ fn small_file_with_immediate_delay_uploads_fast() {
             retry_cycle: 0,
             per_task_delay: Duration::ZERO,
             buffer_size: 16 * 1024 * 1024,
+            // Issue #18 follow-up: the ownership token.
+            token: h.claim("/remote/small.bin"),
         })
         .unwrap();
 
@@ -417,6 +437,8 @@ fn large_file_with_default_delay_uses_5s() {
             retry_cycle: 0,
             per_task_delay: Duration::from_secs(5),
             buffer_size: 16 * 1024 * 1024,
+            // Issue #18 follow-up: the ownership token.
+            token: h.claim("/remote/large.bin"),
         })
         .unwrap();
 
@@ -467,6 +489,8 @@ fn in_memory_payload_uploads_inline_bytes_without_cache_file() {
             retry_cycle: 0,
             per_task_delay: Duration::ZERO,
             buffer_size: 16 * 1024 * 1024,
+            // Issue #18 follow-up: the ownership token.
+            token: h.claim("/remote/off.bin"),
         })
         .unwrap();
 
@@ -541,7 +565,7 @@ fn dirty_sidecar_lingers_with_no_surface_on_upload_failure() {
 
     let inodes: Inodes = Arc::new(dashmap::DashMap::new());
     let disk_cache_index: Arc<dashmap::DashMap<_, _>> = Arc::new(dashmap::DashMap::new());
-    let writeback_pending: Arc<dashmap::DashSet<_>> = Arc::new(dashmap::DashSet::new());
+    let writeback_pending: Arc<dashmap::DashMap<String, u64>> = Arc::new(dashmap::DashMap::new());
     let cache_dir = scratch_dir("dirty-no-surface");
 
     let (tx, handle) = rt.block_on(async {
@@ -569,7 +593,8 @@ fn dirty_sidecar_lingers_with_no_surface_on_upload_failure() {
 
     // Mimic flush/release inserting into writeback_pending first
     // (so the worker's eventual failure path actually clears it).
-    writeback_pending.insert("/remote/stuck.bin".to_string());
+    let stuck_token = writeback::next_writeback_token();
+    writeback_pending.insert("/remote/stuck.bin".to_string(), stuck_token);
 
     // Fresh task: cycle=0, immediate delay. Worker will run
     // 5 attempts (15s of backoff) then re-enqueue at cycle=1.
@@ -583,6 +608,8 @@ fn dirty_sidecar_lingers_with_no_surface_on_upload_failure() {
         retry_cycle: 0,
         per_task_delay: Duration::ZERO,
         buffer_size: 16 * 1024 * 1024,
+        // Issue #18 follow-up: the ownership token.
+        token: stuck_token,
     })
     .unwrap();
 
@@ -688,6 +715,8 @@ fn minimal_mode_unlinks_cache_file_after_successful_upload() {
             retry_cycle: 0,
             per_task_delay: Duration::ZERO,
             buffer_size: 16 * 1024 * 1024,
+            // Issue #18 follow-up: the ownership token.
+            token: h.claim("/remote/minimal.bin"),
         })
         .unwrap();
 
