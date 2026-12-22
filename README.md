@@ -646,6 +646,14 @@ CI tested on Windows with 31 WinFSP integration tests (covering mount/unmount li
 kubectl apply -f csi/deploy/kubernetes/1.20/
 ```
 
+The shipped `06-storageclass.yaml` carries a placeholder `storage` parameter
+(`s3://mntrs-bucket`) — edit it to point at your own bucket before applying,
+otherwise every PVC provisioned from it mounts a backend that does not exist.
+
+Note on `reclaimPolicy`: the driver's `DeleteVolume` is a deliberate no-op —
+it never deletes objects from the backend. `reclaimPolicy: Delete` therefore
+only removes the Kubernetes PV object; the data stays where it is.
+
 StorageClass + PVC example:
 
 ```yaml
@@ -655,9 +663,23 @@ metadata:
   name: mntrs-s3
 provisioner: csi-mntrs
 parameters:
+  # `storage` is the backend. It is required: without it the driver
+  # falls back to `memory://<pvc-name>` — an ephemeral volume that
+  # lives in the controller's memory, so the PVC provisions and mounts
+  # fine and loses every byte when the pod restarts.
   storage: "s3://my-bucket"
+  # Fixed key prefix, joined between the backend URL and the per-PVC
+  # path pattern. `${.PVC.namespace}` / `${.PVC.name}` are expanded.
   prefix: "k8s-pv"
-  --opt s3-endpoint=http://minio:9000
+  # Backend options. The driver reads exactly these names — anything
+  # else is ignored. (`--opt k=v` is the *CLI* spelling; in a
+  # StorageClass the option is a plain parameter.)
+  endpoint: "http://minio:9000"
+  region: "us-east-1"
+  # access-key / secret-key are inline parameters — the driver has no
+  # secretRef support. Prefer injecting AWS_ACCESS_KEY_ID /
+  # AWS_SECRET_ACCESS_KEY into the nodeplugin instead; see
+  # csi/example/kubernetes/secret-example.yaml.
 reclaimPolicy: Retain
 volumeBindingMode: Immediate
 ---
