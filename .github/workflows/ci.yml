@@ -187,39 +187,81 @@ jobs:
         if: matrix.task == 'test'
         run: cargo build --package mntrs-csi
 
-      # `--no-fail-fast`: one red target must not hide the state of the
-      # other 23. Cargo's default stops at the first failing test
-      # binary, which turns a single defect into "no signal at all
-      # about everything after it" — the exact failure mode this issue
-      # is about.
+      # One `cargo test` invocation **per target**, each with its own
+      # `timeout` budget.
+      #
+      # Why not one `cargo test --no-fail-fast --test a --test b …`:
+      # that runs the targets sequentially inside a single cargo
+      # process, so a target that *hangs* wedges the whole step — the
+      # job then sits there until GitHub's 6-hour limit with no signal
+      # at all about which target hung. That is exactly what happened
+      # to this step on 2026-12-22: the job sat on
+      # "Test (integration targets)" for 80+ minutes and the only
+      # thing CI could say about it was the name of the step.
+      #
+      # Per-target invocations with a bounded budget turn that into a
+      # named failure ("target X exceeded 300s") after at most 300 s,
+      # and the `::group::` markers say which target was running when
+      # the job did wedge.
+      #
+      # The loop keeps going after a failure so one red target does
+      # not hide the state of the other 23 — that was `--no-fail-fast`'s
+      # intent, and this keeps it.
       - name: Test (integration targets)
         if: matrix.task == 'test'
         run: |
-          cargo test --no-fail-fast --package mntrs \
-            --test batch_delete_contract \
-            --test bug_regression_test \
-            --test cache_test \
-            --test cli_defaults_test \
-            --test cli_negation_test \
-            --test core_fs_unit_test \
-            --test csi_full_integration_test \
-            --test csi_integration_test \
-            --test csi_mount_internal_test \
-            --test fuse_ops_test \
-            --test issue_670_off_mode \
-            --test max_read_ahead_test \
-            --test microbench \
-            --test mount_internal_test \
-            --test o_append_fuse_notifier_test \
-            --test platform_test \
-            --test refresh_interval_test \
-            --test symlinks_index_test \
-            --test vfs_test \
-            --test write_hang_repro \
-            --test writeback_integration_test \
-            --test xattr_macfuse_cap_test \
-            --test xattr_metadata_test \
-            --test xattr_set_test
+          targets=(
+            batch_delete_contract
+            bug_regression_test
+            cache_test
+            cli_defaults_test
+            cli_negation_test
+            core_fs_unit_test
+            csi_full_integration_test
+            csi_integration_test
+            csi_mount_internal_test
+            fuse_ops_test
+            issue_670_off_mode
+            max_read_ahead_test
+            microbench
+            mount_internal_test
+            o_append_fuse_notifier_test
+            platform_test
+            refresh_interval_test
+            symlinks_index_test
+            vfs_test
+            write_hang_repro
+            writeback_integration_test
+            xattr_macfuse_cap_test
+            xattr_metadata_test
+            xattr_set_test
+          )
+          # Generous: the slowest target locally is
+          # `writeback_integration_test` at ~20 s (debug). 300 s is
+          # 15× that, so the budget only ever fires on a real hang.
+          budget=300
+          failed=""
+          for t in "${targets[@]}"; do
+            echo "::group::integration target: $t"
+            # `|| rc=$?` — GitHub runs `run:` blocks under `bash -e`,
+            # and a bare failing command would abort the whole script
+            # before the bookkeeping below could run.
+            rc=0
+            timeout "$budget" cargo test --package mntrs --test "$t" || rc=$?
+            echo "::endgroup::"
+            if [ "$rc" -ne 0 ]; then
+              if [ "$rc" -eq 124 ]; then
+                echo "::error title=integration target hung::$t exceeded ${budget}s"
+              else
+                echo "::error title=integration target failed::$t (exit $rc)"
+              fi
+              failed="$failed $t"
+            fi
+          done
+          if [ -n "$failed" ]; then
+            echo "failed targets:$failed"
+            exit 1
+          fi
 
       # Issue #583: `off_vs_writes_throughput` is a *timing* guard
       # (off-mode must be ≥2× faster than writes-mode), and the ratio
