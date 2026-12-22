@@ -5936,59 +5936,114 @@ impl CoreFilesystem for MntrsFs {
         }
         {
             let cpath = crate::write_buffer_path(&self.cache_dir, &path);
-            if cpath.exists() {
-                register_pending_writeback(&cpath);
+            // Issue #754: in off mode the bytes live in the
+            // per-path in-memory buffer — there is no on-disk
+            // write buffer to read from. This enqueue used to
+            // ship `in_memory_payload: None`, which made the
+            // worker read the cache file at upload time. That
+            // file is filled asynchronously by the disk-write
+            // pool, so the worker could read a half-written
+            // (or hole-y) file and PUT a truncated object to the
+            // backend — the "md5 mismatch after pod rebuild"
+            // failure in the CSI e2e.
+            //
+            // The buffer is the truth in off mode, and this
+            // write has already been pushed into it (see the
+            // off-mode branch above), so ship it inline —
+            // exactly what the flush / release handlers do.
+            let off_mode = !self.cache_mode.disk_write_buffer();
+            // Off mode: the payload is what matters, not the
+            // cache file — the enqueue must not depend on a
+            // disk artifact that a racy pool may not have
+            // created yet. Disk modes keep the
+            // `cpath.exists()` gate: there the cache file IS
+            // the upload source.
+            let may_enqueue = off_mode || cpath.exists();
+            if may_enqueue {
+                if !off_mode {
+                    register_pending_writeback(&cpath);
+                }
                 if let Some(tx) = self.writeback_sender.get()
                     && self.writeback_pending.insert((*path).to_string())
                 {
-                    // Issue #202: small files skip the 5s delay
-                    // queue (per_task_writeback_delay returns
-                    // Duration::ZERO for files < threshold) so
-                    // SQLite / etcd / RocksDB writes hit S3
-                    // before the next flush, not 5s after.
-                    let delay = self.per_task_writeback_delay(_ino, _fh);
-                    // Issue #268.2 O9: symmetry with the
-                    // flush/release handlers at L3733/L3902.
-                    // Pre-fix this `let _ =` was silent —
-                    // worker death silently dropped the
-                    // writeback, and the .dirty sidecar only
-                    // got recovered on next mount. Warn so
-                    // operators can correlate "write returned
-                    // Ok but data didn't upload" with worker
-                    // shutdown.
-                    //
-                    // Issue T1-2: also remove the
-                    // `writeback_pending` entry we just inserted
-                    // when the send fails — otherwise the entry
-                    // sits in the DashSet forever, inflating the
-                    // set with phantom pending writes (and
-                    // eventually defeating the `pending.len()`
-                    // operator-warning check below + the
-                    // `flush_dirty` skip-if-empty optimization).
-                    let task = WritebackTask {
-                        ino: _ino,
-                        remote_path: path.to_string(),
-                        write_buffer_path: cpath,
-                        in_memory_payload: None,
-                        // Issue #T2-N: Minimal-mode unlinks the
-                        // cache file after upload. write() falls
-                        // back to this path on op.write() failure,
-                        // so the cache file may already exist on
-                        // disk and needs the same unlink treatment.
-                        delete_cache_on_success: self.cache_mode.delete_cache_on_success(),
-                        retry_cycle: 0,
-                        per_task_delay: delay,
-                        // Issue #595: forward upload chunk size.
-                        buffer_size: self.buffer_size,
+                    // Issue #38 dedup: the insert above only
+                    // succeeds when no writeback for this path
+                    // is in flight, so the buffer copy below
+                    // (O(file size)) happens at most once per
+                    // pending window — not once per FUSE
+                    // write. Copying the whole buffer on every
+                    // write of a multi-chunk file would be
+                    // O(n^2) in the file size.
+                    let in_memory_payload: Option<bytes::Bytes> = if off_mode {
+                        self.handles.get(&fh_val).and_then(|e| match e.value() {
+                            crate::FileHandleState::Write {
+                                in_memory_buffer: Some(buf),
+                                ..
+                            } => buf
+                                .data
+                                .lock()
+                                .ok()
+                                .map(|v| bytes::Bytes::copy_from_slice(&v)),
+                            _ => None,
+                        })
+                    } else {
+                        None
                     };
-                    if let Err(e) = tx.send(task) {
-                        tracing::warn!(
-                            path = %path,
-                            error = %e,
-                            "write: writeback enqueue failed; \
-                             .dirty sidecar will recover on next mount"
-                        );
+                    // Off mode without a buffer: nothing to
+                    // upload. Undo the pending insert so a later
+                    // flush / release can still enqueue.
+                    if off_mode && in_memory_payload.is_none() {
                         self.writeback_pending.remove(&*path);
+                    } else {
+                        // Issue #202: small files skip the 5s delay
+                        // queue (per_task_writeback_delay returns
+                        // Duration::ZERO for files < threshold) so
+                        // SQLite / etcd / RocksDB writes hit S3
+                        // before the next flush, not 5s after.
+                        let delay = self.per_task_writeback_delay(_ino, _fh);
+                        // Issue #268.2 O9: symmetry with the
+                        // flush/release handlers at L3733/L3902.
+                        // Pre-fix this `let _ =` was silent —
+                        // worker death silently dropped the
+                        // writeback, and the .dirty sidecar only
+                        // got recovered on next mount. Warn so
+                        // operators can correlate "write returned
+                        // Ok but data didn't upload" with worker
+                        // shutdown.
+                        //
+                        // Issue T1-2: also remove the
+                        // `writeback_pending` entry we just inserted
+                        // when the send fails — otherwise the entry
+                        // sits in the DashSet forever, inflating the
+                        // set with phantom pending writes (and
+                        // eventually defeating the `pending.len()`
+                        // operator-warning check below + the
+                        // `flush_dirty` skip-if-empty optimization).
+                        let task = WritebackTask {
+                            ino: _ino,
+                            remote_path: path.to_string(),
+                            write_buffer_path: cpath,
+                            in_memory_payload,
+                            // Issue #T2-N: Minimal-mode unlinks the
+                            // cache file after upload. write() falls
+                            // back to this path on op.write() failure,
+                            // so the cache file may already exist on
+                            // disk and needs the same unlink treatment.
+                            delete_cache_on_success: self.cache_mode.delete_cache_on_success(),
+                            retry_cycle: 0,
+                            per_task_delay: delay,
+                            // Issue #595: forward upload chunk size.
+                            buffer_size: self.buffer_size,
+                        };
+                        if let Err(e) = tx.send(task) {
+                            tracing::warn!(
+                                path = %path,
+                                error = %e,
+                                "write: writeback enqueue failed; \
+                                 .dirty sidecar will recover on next mount"
+                            );
+                            self.writeback_pending.remove(&*path);
+                        }
                     }
                 }
             }
@@ -6723,11 +6778,23 @@ impl CoreFilesystem for MntrsFs {
             // is no next-mount recovery path (the in-memory
             // payload is gone if the daemon crashes before
             // the worker flushes). Document this explicitly.
-            if in_memory_payload.is_none() && cpath.exists() {
+            //
+            // Issue #754: the same holds for the enqueue
+            // decision below. In off mode the cache file is not
+            // the upload source — the buffer is — so falling
+            // back to `cpath.exists()` would let the worker
+            // upload the cache file (filled asynchronously by
+            // the disk-write pool, i.e. possibly half-written).
+            let off_mode = !self.cache_mode.disk_write_buffer();
+            if !off_mode && in_memory_payload.is_none() && cpath.exists() {
                 let sidecar = cpath.with_extension("dirty");
                 let _ = std::fs::write(&sidecar, path.as_bytes());
             }
-            let should_enqueue = in_memory_payload.is_some() || cpath.exists();
+            let should_enqueue = if off_mode {
+                in_memory_payload.is_some()
+            } else {
+                in_memory_payload.is_some() || cpath.exists()
+            };
             if should_enqueue {
                 if let Some(tx) = self.writeback_sender.get() {
                     // Bug 22 (release-side mirror of the flush

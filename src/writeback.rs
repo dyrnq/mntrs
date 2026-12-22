@@ -579,6 +579,18 @@ pub(crate) fn spawn_with_off_mode_buffers(
                             let _ = std::fs::remove_file(
                                 task.write_buffer_path.with_extension("dirty"),
                             );
+                            // Issue #754: drop the pending entry
+                            // too. It is only cleared on the
+                            // upload-success path, so leaving it
+                            // set here would block EVERY later
+                            // enqueue for this path — the flush /
+                            // release handlers dedup on
+                            // `writeback_pending.insert()`, and
+                            // that insert would keep failing. The
+                            // file would then never reach the
+                            // backend, even though the bytes are
+                            // still in the handle's buffer.
+                            writeback_pending.remove(task.remote_path.as_str());
                             continue;
                         }
                     }
