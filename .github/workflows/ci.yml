@@ -123,6 +123,15 @@ jobs:
         if: matrix.task == 'test'
         run: cargo test --workspace --lib
 
+      # Issue #741 / #737: `cargo test --workspace --lib` only runs
+      # library targets. The `mntrs-csi` crate has no [lib] target —
+      # its unit tests live in the binary's `mod tests` — so every
+      # one of them was silently skipped by CI. They are the only
+      # coverage the CSI driver's parameter handling has.
+      - name: Test (mntrs-csi unit tests)
+        if: matrix.task == 'test'
+        run: cargo test --package mntrs-csi
+
       # Issue #670: the off-mode write path (`--vfs-cache-mode=off`,
       # the default) used to fabricate a zero-filled prefix on an
       # append, could not serve a read through a second handle
