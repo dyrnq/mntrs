@@ -144,6 +144,76 @@ jobs:
         if: matrix.task == 'test'
         run: cargo test --package mntrs --test issue_670_off_mode
 
+      # Issue #737: `cargo test --workspace --lib` selects *library*
+      # targets only — every `tests/` integration target in this repo
+      # was dead in CI. The list below is every `tests/` target that
+      # is hermetic on Linux: no FUSE mount, no MinIO, no HDFS.
+      #
+      # Deliberately NOT in this list:
+      #   * `hdfs_integration_test` — needs the `hdfs-jni` feature
+      #     and a live HDFS; the `hdfs-jni` matrix task covers it.
+      #   * `platform_linux_fuse_integration_test` — real FUSE
+      #     mounts; the `bench (fuse-integration, …)` job in
+      #     bench.yml runs it on every PR.
+      #   * `platform_windows_winfsp_*` — Windows-only; ci-windows.yml
+      #     runs those.
+      #   * `issue_583_write_ab` — a timing guard; it needs a release
+      #     build to be meaningful. It runs in the release step below.
+      #   * `write_wait_microbench` — still red, and *not* fixable by
+      #     serializing it: with `--test-threads=1` it still fails
+      #     `write_wait_long_defers_upload` about one run in four
+      #     (measured 1 failure in 4 serial release runs). The root
+      #     cause is the process-static `writeback::PENDING_COUNT`
+      #     that a previous test's writeback worker keeps touching
+      #     after its own test ended — the per-FS counter fix is
+      #     tracked in #680. Until that lands, running the target
+      #     here would make CI red at random.
+      #
+      # `issue_670_off_mode` is in this list too; it also has its own
+      # step above (added for #670), so it runs twice. That is cheap
+      # (~2 s) and keeps the list self-contained.
+      - name: Test (integration targets)
+        if: matrix.task == 'test'
+        run: |
+          cargo test --package mntrs \
+            --test batch_delete_contract \
+            --test bug_regression_test \
+            --test cache_test \
+            --test cli_defaults_test \
+            --test cli_negation_test \
+            --test core_fs_unit_test \
+            --test csi_full_integration_test \
+            --test csi_integration_test \
+            --test csi_mount_internal_test \
+            --test fuse_ops_test \
+            --test issue_670_off_mode \
+            --test max_read_ahead_test \
+            --test microbench \
+            --test mount_internal_test \
+            --test o_append_fuse_notifier_test \
+            --test platform_test \
+            --test refresh_interval_test \
+            --test symlinks_index_test \
+            --test vfs_test \
+            --test write_hang_repro \
+            --test writeback_integration_test \
+            --test xattr_macfuse_cap_test \
+            --test xattr_metadata_test \
+            --test xattr_set_test
+
+      # Issue #583: `off_vs_writes_throughput` is a *timing* guard
+      # (off-mode must be ≥2× faster than writes-mode), and the ratio
+      # it measures collapses in a debug build: the debug overhead of
+      # the in-memory path dominates, so the measured ratio lands at
+      # ~1.9× against a 2.0× floor and the test fails intermittently.
+      # The test's own doc says to run it with `--release`, where the
+      # ratio is a stable ~5.9× (measured 5.84× / 5.90× / 5.99× on
+      # three consecutive runs). The build job ships the release test
+      # binaries, so this reuses them.
+      - name: Test (issue #583 off-vs-writes A/B)
+        if: matrix.task == 'test'
+        run: cargo test --release --package mntrs --test issue_583_write_ab
+
       - name: Clippy
         if: matrix.task == 'clippy'
         run: cargo clippy --workspace --all-targets -- -D warnings

@@ -19,11 +19,13 @@
 //!
 //! Backends used:
 //!   * `Memory` for the gate / namespace / UTF-8 /
-//!     NotFound-when-absent cases (no `user_metadata`
-//!     roundtrip support — see writer.rs:51 in
-//!     opendal-core-0.57/src/services/memory, which only
-//!     persists cache_control / content_disposition /
-//!     content_type / content_encoding from OpWrite).
+//!     NotFound-when-absent cases. Note: the Memory service
+//!     **does** persist `user_metadata` as of opendal 0.60 — it
+//!     advertises `write_with_user_metadata = true`
+//!     (`opendal-core-0.60.0/src/services/memory/backend.rs:75`).
+//!     It did not in 0.57, which is where the stale
+//!     "Memory discards user_metadata" premise in this file
+//!     came from (issue #737).
 //!   * `Fs` (Unix-only) for the full roundtrip — the opendal
 //!     fs backend advertises `write_with_user_metadata: true`
 //!     (backend.rs:148 in opendal-service-fs-0.58.1) and
@@ -216,23 +218,28 @@ fn setxattr_on_directory_returns_unsupported() {
 /// NotFound so the kernel surfaces ENODATA rather than
 /// silently succeeding. POSIX semantics (matches `xattr -d`
 /// on an absent key returning ENODATA).
+///
+/// The key removed here was **never set** — that is the whole
+/// point of the contract. The previous version of this test set
+/// `user.tmp` first and then removed it, relying on the Memory
+/// backend dropping `user_metadata` on write. That stopped being
+/// true in opendal 0.60: the Memory service now advertises
+/// `write_with_user_metadata = true`
+/// (`opendal-core-0.60.0/src/services/memory/backend.rs:75`), so
+/// the set really does land and the remove really does succeed.
+/// The old premise made this test assert the *opposite* of what
+/// it claimed to assert — it only ever passed because the
+/// target was never run by CI (issue #737).
 #[test]
 fn removexattr_absent_key_returns_not_found() {
     let fs = enabled_fs();
     let ino = write_file(&fs, "a.txt", b"hello");
-    // Set then immediately remove.
-    fs.setxattr(ino, "user.tmp", b"v", 0).expect("setxattr ok");
-    // Note: on the Memory backend the user_metadata
-    // roundtrip through stat() is a no-op (the Memory
-    // writer discards user_metadata — see writer.rs in
-    // opendal-core-0.57/src/services/memory). So this test
-    // asserts the NotFound contract even without a
-    // successful setxattr having made the key visible
-    // through stat. The removexattr's own
-    // `existing.contains_key(&key)` check still runs — it
-    // just sees the empty map and returns NotFound.
+    // A different key *is* set, so the failure below can't be
+    // explained by "the backend has no user metadata at all".
+    fs.setxattr(ino, "user.other", b"v", 0)
+        .expect("setxattr ok");
     let err = fs
-        .removexattr(ino, "user.tmp")
+        .removexattr(ino, "user.never-set")
         .expect_err("removexattr on absent key should error");
     assert_eq!(
         err.kind(),
@@ -514,36 +521,31 @@ fn setxattr_xattr_replace_on_absent_key_succeeds_in_mntrs() {
 ///   - removexattr A → listxattr shows only B
 ///   - removexattr B → listxattr shows only the unconditional
 ///     fields (`user.content_length` is always present on
-///     non-empty files)
+///     non-empty files; `user.mtime` is present whenever the
+///     backend reports a last-modified time, which the Fs
+///     backend always does)
 ///
 /// Backend: opendal Fs (Unix-only). Memory would silently
 /// no-op the roundtrip and turn this test into a no-op.
 ///
-/// KNOWN-ISSUE: Step 4 / Step 5 (removexattr → listxattr)
-/// currently fail on the Fs backend because opendal's
-/// `set_user_metadata` (opendal-service-fs-0.58.0/src/core.rs
-/// lines 267-273) only iterates the *new* map's keys — it
-/// never deletes old xattrs that aren't in the new map. So
-/// `removexattr` writes an empty / partial map but the
-/// underlying `user.<key>` xattr persists on the tempdir file.
-/// The pre-existing `removexattr_user_key_drops_it_on_fs_backend`
-/// test above hits the same root cause; CI does not run
-/// `xattr_set_test` so neither surfaces in PR checks.
+/// Issue #737: this test used to be `#[ignore]`d with the
+/// reason "opendal Fs backend set_user_metadata does not
+/// clear absent user.* xattrs". That reason was **stale**:
+/// it described opendal-service-fs-0.58.0, and the repo is
+/// now on opendal 0.60, where the removal *does* work — the
+/// two removed keys are gone from `listxattr`. What actually
+/// failed was the Step-5 expectation: it listed only
+/// `user.content_length`, but `listxattr` also advertises
+/// `user.mtime` unconditionally (it is pushed whenever
+/// `Metadata::last_modified()` is `Some`, which is always for
+/// the Fs backend — `src/lib.rs:8996`). So the assertion was
+/// missing a field, not the implementation missing a removal.
 ///
-/// This test is pinned as the spec the implementation must
-/// meet. Remove the `#[ignore]` once a follow-up fixes
-/// `MntrsFs::removexattr` to actively clear removed keys
-/// (either by going around opendal via the `xattr` crate, or
-/// by patching the upstream backend). The existing
-/// `removexattr_user_key_drops_it_on_fs_backend` (currently
-/// green on dev CI under a different file path) is the
-/// smoke-test target; this one is the full e2e contract.
+/// The `#[ignore]` is gone: the test now runs (and passes) as
+/// part of the `xattr_set_test` target, which issue #737 wires
+/// into CI.
 #[cfg(unix)]
 #[test]
-#[ignore = "known-issue: opendal Fs backend set_user_metadata \
-            does not clear absent user.* xattrs (see comment above). \
-            Re-enable when MntrsFs::removexattr or the upstream \
-            backend gains explicit clear semantics."]
 fn mixed_set_list_remove_listxattr_fs_backend() {
     use opendal::services::Fs;
 
@@ -632,8 +634,9 @@ fn mixed_set_list_remove_listxattr_fs_backend() {
         "listxattr still includes user.beta: got {name_strs:?}"
     );
 
-    // Step 5: removexattr B → listxattr shows only
-    // user.content_length (the unconditional field).
+    // Step 5: removexattr B → listxattr shows only the
+    // unconditional fields (user.content_length always,
+    // user.mtime whenever the backend reports a mtime).
     fs.removexattr(ino, "user.beta").expect("removexattr B ok");
     let names = fs.listxattr(ino).expect("listxattr after removexattr B");
     let name_strs: Vec<String> = names
@@ -642,8 +645,8 @@ fn mixed_set_list_remove_listxattr_fs_backend() {
         .collect();
     assert_eq!(
         name_strs,
-        vec!["user.content_length".to_string()],
+        vec!["user.content_length".to_string(), "user.mtime".to_string(),],
         "listxattr after removing both user.<key> entries should show only \
-         the unconditional user.content_length field; got {name_strs:?}"
+         the unconditional fields; got {name_strs:?}"
     );
 }
