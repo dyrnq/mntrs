@@ -319,6 +319,12 @@ impl Metrics {
     /// Output format matches
     /// https://prometheus.io/docs/instrumenting/exposition_formats/
     pub fn snapshot(&self) -> String {
+        // Issue #680: the gauge was never written — it always
+        // rendered as 0. The writeback workers now own per-mount
+        // counters; the process-wide sum is what a daemon-level
+        // gauge should show.
+        self.writeback_pending_gauge
+            .store(crate::writeback::pending_count() as u64, Ordering::Relaxed);
         let mut out = String::with_capacity(4096);
         out.push_str("# HELP fuse_request_total FUSE operations by op + result\n");
         out.push_str("# TYPE fuse_request_total counter\n");

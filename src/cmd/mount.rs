@@ -990,7 +990,12 @@ pub fn unmount_internal(mountpoint: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Returns number of in-flight writeback tasks.
+/// Returns number of in-flight writeback tasks **in this process**.
+///
+/// Issue #680: the counter is per writeback worker; this sums the
+/// live workers, which is what a daemon-level view wants. A caller
+/// that needs one mount's own backlog asks the filesystem
+/// (`MntrsFs::writeback_pending_count`).
 pub fn pending_writebacks() -> usize {
     crate::writeback::pending_count()
 }
@@ -1557,6 +1562,9 @@ pub fn mount(
         handle_caching: std::time::Duration::from_secs(vfs_handle_caching),
         disk_total_size: vfs_disk_space_total_size * 1024 * 1024 * 1024 * 1024, // TB to bytes
         writeback_sender: std::sync::OnceLock::new(),
+        // Issue #680: filled in by `common_init_wb` when the
+        // writeback worker is spawned.
+        writeback_pending_counter: std::sync::OnceLock::new(),
         concurrent_delete_config,
         concurrent_deleter: std::sync::OnceLock::new(),
         // Unix-only — see MntrsFs::fuse_notifier in lib.rs.

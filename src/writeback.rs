@@ -195,12 +195,78 @@ pub fn task_is_current(pending: &dashmap::DashMap<String, u64>, path: &str, toke
 /// The shared sender used by FUSE threads to enqueue writeback work.
 pub type Sender = tokio::sync::mpsc::UnboundedSender<WritebackTask>;
 
-/// Global counter of pending writeback tasks.
-static PENDING_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Per-worker counter of in-flight writeback tasks (issue #680).
+///
+/// The counter used to be a process-static `AtomicU64` that every
+/// worker in the process shared. That made the number meaningless
+/// for anything but "the whole process":
+///
+///   * a test that built its own `MntrsFs` saw the pending tasks of
+///     its sibling tests (`tests/write_wait_microbench.rs` was flaky
+///     for exactly this reason), and
+///   * a daemon with two mounts showed one mount's backlog on the
+///     other.
+///
+/// Each worker now owns a counter. The process-wide total is the
+/// sum over the live counters (see [`pending_count`]), and a
+/// filesystem can ask for its own number via
+/// `MntrsFs::writeback_pending_count`.
+#[derive(Clone, Default)]
+pub struct PendingCounter(Arc<AtomicU64>);
 
-/// Return number of in-flight writeback tasks (queued or uploading).
+impl PendingCounter {
+    /// A fresh counter, starting at zero.
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicU64::new(0)))
+    }
+
+    /// Number of tasks this worker currently has in flight.
+    pub fn get(&self) -> usize {
+        self.0.load(Ordering::Relaxed) as usize
+    }
+
+    fn inc(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn dec(&self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The live per-worker counters, kept weakly so a counter dies with
+/// its worker. Entries whose worker is gone are pruned on every read.
+static PENDING_COUNTERS: std::sync::Mutex<Vec<std::sync::Weak<AtomicU64>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Register a worker's counter so the process-wide total can see it.
+fn register_counter(counter: &PendingCounter) {
+    let mut counters = PENDING_COUNTERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    counters.push(Arc::downgrade(&counter.0));
+}
+
+/// Number of in-flight writeback tasks (queued or uploading) across
+/// **all** workers in this process.
+///
+/// This is the process-wide total — the same number the daemon
+/// reports and the CSI driver polls. A caller that needs its own
+/// filesystem's number must ask the filesystem
+/// (`MntrsFs::writeback_pending_count`), not this.
 pub fn pending_count() -> usize {
-    PENDING_COUNT.load(Ordering::Relaxed) as usize
+    let mut counters = PENDING_COUNTERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut total = 0usize;
+    counters.retain(|weak| match weak.upgrade() {
+        Some(counter) => {
+            total += counter.load(Ordering::Relaxed) as usize;
+            true
+        }
+        None => false,
+    });
+    total
 }
 
 /// Cap on how many times a single task can be re-enqueued
@@ -472,11 +538,16 @@ pub fn spawn(
     // not initialized (test paths). See
     // `src/io/sync.rs` and PR #616.
     handle: tokio::runtime::Handle,
-) -> (Sender, tokio::task::JoinHandle<()>) {
+) -> (Sender, tokio::task::JoinHandle<()>, PendingCounter) {
     // Issue #670: no off-mode pending buffers — the disk-backed
     // modes don't use them. The mount path calls
     // `spawn_with_off_mode_buffers` instead.
-    spawn_with_off_mode_buffers(
+    //
+    // Issue #680: the worker owns its own in-flight counter. The
+    // caller gets a handle to it so it can report *this* worker's
+    // backlog instead of the process-wide sum.
+    let pending = PendingCounter::new();
+    let (tx, handle) = spawn_with_off_mode_buffers(
         op,
         inodes,
         disk_cache_index,
@@ -485,7 +556,9 @@ pub fn spawn(
         Arc::new(dashmap::DashMap::new()),
         delay,
         handle,
-    )
+        pending.clone(),
+    );
+    (tx, handle, pending)
 }
 
 /// Issue #670: `spawn` plus the off-mode per-path pending write
@@ -507,7 +580,11 @@ pub(crate) fn spawn_with_off_mode_buffers(
     off_mode_buffers: Arc<dashmap::DashMap<String, crate::OffModeBuffer>>,
     delay: Duration,
     handle: tokio::runtime::Handle,
+    // Issue #680: the worker's own in-flight counter.
+    pending: PendingCounter,
 ) -> (Sender, tokio::task::JoinHandle<()>) {
+    // Make this worker's counter visible to the process-wide total.
+    register_counter(&pending);
     // Note (issue #595): upload chunk size is **not** stored
     // here. Every `WritebackTask` carries its own `buffer_size`
     // (set at the call site that constructs the task from
@@ -537,20 +614,18 @@ pub(crate) fn spawn_with_off_mode_buffers(
         // `handle` (io::sync) so the tick task shares the
         // same multi-thread pool as the upload worker
         // itself — never falls back to rt()'s 1 worker.
+        let pending_for_tick = pending.clone();
         tick_handle.spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
-                tracing::info!(
-                    pending = PENDING_COUNT.load(Ordering::Relaxed),
-                    "writeback queue tick"
-                );
+                tracing::info!(pending = pending_for_tick.get(), "writeback queue tick");
             }
         });
 
         loop {
             // Drain channel into queue
             while let Ok(task) = rx.try_recv() {
-                PENDING_COUNT.fetch_add(1, Ordering::Relaxed);
+                pending.inc();
                 tracing::debug!(
                     path = %task.remote_path,
                     cycle = task.retry_cycle,
@@ -588,7 +663,7 @@ pub(crate) fn spawn_with_off_mode_buffers(
             if queue.is_empty() {
                 match rx.recv().await {
                     Some(task) => {
-                        PENDING_COUNT.fetch_add(1, Ordering::Relaxed);
+                        pending.inc();
                         let cycle = task.retry_cycle;
                         let enqueue_at = if cycle == 0 {
                             let per_task = if task.per_task_delay == Duration::MAX {
@@ -648,7 +723,7 @@ pub(crate) fn spawn_with_off_mode_buffers(
                 // saw `::error::rename src still exists` in ~6% of
                 // iterations because of it.
                 if !task_is_current(&writeback_pending, &task.remote_path, task.token) {
-                    PENDING_COUNT.fetch_sub(1, Ordering::Relaxed);
+                    pending.dec();
                     tracing::info!(
                         path = %task.remote_path,
                         cycle = task.retry_cycle,
@@ -678,7 +753,7 @@ pub(crate) fn spawn_with_off_mode_buffers(
                             // Log at info so operators can
                             // distinguish "LRU evicted before
                             // upload" from "filesystem gone".
-                            PENDING_COUNT.fetch_sub(1, Ordering::Relaxed);
+                            pending.dec();
                             tracing::info!(
                                 path = %task.write_buffer_path.display(),
                                 cycle = task.retry_cycle,
@@ -762,6 +837,10 @@ pub(crate) fn spawn_with_off_mode_buffers(
                 // exact bytes landed, re-uploaded when it moved on
                 // in the meantime.
                 let off_mode_buffers_for_upload = off_mode_buffers.clone();
+                // Issue #680: the upload task needs its own handle on
+                // this worker's counter — the outer loop keeps
+                // counting too.
+                let pending_for_upload = pending.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     let mut last_err = None;
@@ -781,7 +860,7 @@ pub(crate) fn spawn_with_off_mode_buffers(
                         // file back into the backend after the
                         // user already removed it.
                         if !task_is_current(&writeback_pending_for_upload, &remote, token) {
-                            PENDING_COUNT.fetch_sub(1, Ordering::Relaxed);
+                            pending_for_upload.dec();
                             tracing::info!(
                                 path = %remote,
                                 attempt,
@@ -921,7 +1000,7 @@ pub(crate) fn spawn_with_off_mode_buffers(
                                 // (the bytes rode in `data`).
                                 // `remove_file` returns NotFound
                                 // which we already swallow via `let _`.
-                                PENDING_COUNT.fetch_sub(1, Ordering::Relaxed);
+                                pending_for_upload.dec();
                                 if in_memory_payload.is_none() {
                                     let _ = std::fs::remove_file(
                                         write_buffer_path.with_extension("dirty"),
@@ -1116,7 +1195,7 @@ pub(crate) fn spawn_with_off_mode_buffers(
                     // the permanent failure.
                     let next_cycle = cycle + 1;
                     if next_cycle > MAX_REENQUEUE_CYCLES {
-                        PENDING_COUNT.fetch_sub(1, Ordering::Relaxed);
+                        pending_for_upload.dec();
                         // Issue #38: clear the
                         // pending entry so a future
                         // flush/release with new
@@ -1195,7 +1274,7 @@ pub(crate) fn spawn_with_off_mode_buffers(
                         // retry is dropped as stale.
                         token,
                     });
-                    // PENDING_COUNT stays the same —
+                    // The pending count stays the same —
                     // the task is still in flight,
                     // just moved from the delay queue
                     // back to the channel.
@@ -1216,6 +1295,46 @@ pub(crate) fn spawn_with_off_mode_buffers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #680: two counters must not see each other's tasks.
+    /// This is the whole point of the change — the counter used to
+    /// be one process-static `AtomicU64` that every worker shared.
+    #[test]
+    fn pending_counters_are_independent() {
+        let a = PendingCounter::new();
+        let b = PendingCounter::new();
+        assert_eq!(a.get(), 0);
+        assert_eq!(b.get(), 0);
+        a.inc();
+        assert_eq!(a.get(), 1);
+        assert_eq!(b.get(), 0, "a counter must not see another worker's tasks");
+        a.dec();
+        assert_eq!(a.get(), 0);
+    }
+
+    /// Issue #680: the process-wide total is the sum over the live
+    /// counters, and a counter whose worker is gone stops
+    /// contributing.
+    #[test]
+    fn process_total_sums_live_counters() {
+        let before = pending_count();
+        let counter = PendingCounter::new();
+        register_counter(&counter);
+        counter.inc();
+        assert_eq!(
+            pending_count(),
+            before + 1,
+            "a registered counter contributes to the process-wide total"
+        );
+        drop(counter);
+        // The registry holds a `Weak`, so the entry dies with the
+        // counter — the total must not keep the stale number.
+        assert_eq!(
+            pending_count(),
+            before,
+            "a dropped counter must not keep contributing to the total"
+        );
+    }
 
     /// Issue #53: the retry-exhaustion re-enqueue must
     /// be bounded. The cap is `MAX_REENQUEUE_CYCLES` —
