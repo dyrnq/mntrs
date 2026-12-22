@@ -82,6 +82,252 @@ fn decode_volume_id(volume_id: &str) -> String {
 }
 
 // ============================================================
+// StorageClass parameter resolution (issue #741)
+// ============================================================
+
+/// StorageClass / volume-context parameters that may carry the backend
+/// URL, in lookup priority order.
+///
+/// `create_volume` and `parse_volume_context` MUST agree on this list.
+/// Before issue #741 they did not: `create_volume` only knew `storage`
+/// and `storageUrl`, while `parse_volume_context` additionally claimed
+/// to understand `storage-url`. A StorageClass using `storage-url`
+/// therefore fell back to `memory://<name>` in the controller stage —
+/// and because `create_volume` wrote that fallback back into the
+/// volume context under the `storage` key, the node stage mounted the
+/// empty in-memory backend too. The volume looked healthy and lost
+/// every byte on pod restart.
+const STORAGE_KEYS: &[&str] = &["storage", "storageUrl", "storage-url"];
+
+/// StorageClass parameter holding a fixed key prefix. Joined between
+/// the backend URL and the per-PVC path pattern.
+const PREFIX_KEY: &str = "prefix";
+
+/// Alias for [`PREFIX_KEY`] — joined the same way. `prefix` wins when
+/// both are present.
+const PATH_KEY: &str = "path";
+
+/// StorageClass parameter holding the per-PVC path pattern.
+const PATH_PATTERN_KEY: &str = "pathPattern";
+
+/// PVC identity parameters, injected into the StorageClass parameters
+/// by the external-provisioner.
+const PVC_NAME_KEY: &str = "csi.storage.k8s.io/pvc/name";
+const PVC_NAMESPACE_KEY: &str = "csi.storage.k8s.io/pvc/namespace";
+
+/// Find the backend URL in a parameter map, honouring [`STORAGE_KEYS`]
+/// priority. Returns the matched key and its value, or `None` when no
+/// storage key is present (or every one of them is empty).
+fn find_storage_key(params: &HashMap<String, String>) -> Option<(&'static str, String)> {
+    STORAGE_KEYS.iter().find_map(|key| {
+        params
+            .get(*key)
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(|v| (*key, v.to_string()))
+    })
+}
+
+/// Join a base URL with a sub-path, collapsing the slash between them.
+fn join_url(base: &str, suffix: &str) -> String {
+    format!(
+        "{}/{}",
+        base.trim_end_matches('/'),
+        suffix.trim_start_matches('/')
+    )
+}
+
+/// The PVC identity that path patterns are expanded against.
+fn pvc_identity(params: &HashMap<String, String>, fallback_name: &str) -> (String, String) {
+    let name = params
+        .get(PVC_NAME_KEY)
+        .cloned()
+        .unwrap_or_else(|| fallback_name.to_string());
+    let ns = params
+        .get(PVC_NAMESPACE_KEY)
+        .cloned()
+        .unwrap_or_else(|| "default".to_string());
+    (name, ns)
+}
+
+/// The prefix to join, if any. `prefix` wins over the `path` alias.
+fn prefix_of(params: &HashMap<String, String>) -> Option<String> {
+    params
+        .get(PREFIX_KEY)
+        .or_else(|| params.get(PATH_KEY))
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .map(|v| v.to_string())
+}
+
+/// The path component of a storage URL — everything after the scheme
+/// and the authority, without a trailing slash.
+fn url_path(url: &str) -> &str {
+    match url.find("://") {
+        Some(i) => match url[i + 3..].find('/') {
+            Some(j) => url[i + 4 + j..].trim_end_matches('/'),
+            None => "",
+        },
+        None => url.trim_start_matches('/').trim_end_matches('/'),
+    }
+}
+
+/// Whether the path of `url` contains `segment` as a whole path
+/// component sequence.
+fn url_path_contains(url: &str, segment: &str) -> bool {
+    let segment = segment.trim_matches('/');
+    if segment.is_empty() {
+        return true;
+    }
+    let path = url_path(url);
+    path == segment
+        || path.starts_with(&format!("{segment}/"))
+        || path.contains(&format!("/{segment}/"))
+        || path.ends_with(&format!("/{segment}"))
+}
+
+/// Whether the path of `url` ends with `segment`.
+fn url_path_ends_with(url: &str, segment: &str) -> bool {
+    let segment = segment.trim_matches('/');
+    if segment.is_empty() {
+        return true;
+    }
+    url_path(url).ends_with(segment)
+}
+
+/// Whether `s` carries a `${.PVC.*}` placeholder.
+fn has_pvc_placeholder(s: &str) -> bool {
+    s.contains("${.PVC.")
+}
+
+/// Where a parameter map came from. It decides whether the `storage`
+/// key is a raw base URL or an already-resolved one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParamSource {
+    /// Raw StorageClass parameters — the controller stage. `storage`
+    /// is the base URL and the prefix / path pattern still have to be
+    /// joined onto it.
+    StorageClass,
+    /// A volume context — the node stage. `create_volume` wrote the
+    /// fully resolved URL there, so it is used verbatim.
+    VolumeContext,
+}
+
+/// Warn when a prefix / path pattern sits next to an already-resolved
+/// `storage` URL but is not part of it. That parameter was dropped,
+/// which is exactly the silent failure issue #741 is about.
+fn warn_if_unresolved(params: &HashMap<String, String>, base: &str, pvc_name: &str, pvc_ns: &str) {
+    let known_identity = !pvc_name.is_empty();
+    if let Some(p) = prefix_of(params) {
+        if known_identity || !has_pvc_placeholder(&p) {
+            let expanded = expand_path_pattern(&p, pvc_name, pvc_ns);
+            if !url_path_contains(base, &expanded) {
+                tracing::warn!(
+                    storage = %base,
+                    prefix = %p,
+                    "volume context carries an authoritative 'storage' URL that does not \
+                     include the prefix — the prefix is ignored; encode it in the \
+                     storage URL path, or use 'storage-url' instead of 'storage'"
+                );
+            }
+        }
+    }
+    if let Some(pattern) = params
+        .get(PATH_PATTERN_KEY)
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+    {
+        if known_identity || !has_pvc_placeholder(pattern) {
+            let expanded = expand_path_pattern(pattern, pvc_name, pvc_ns);
+            if !url_path_ends_with(base, &expanded) {
+                tracing::warn!(
+                    storage = %base,
+                    path_pattern = %pattern,
+                    "volume context carries an authoritative 'storage' URL that does not \
+                     include the path pattern — the path pattern is ignored"
+                );
+            }
+        }
+    }
+}
+
+/// Resolve the backend URL of a volume from its parameter map.
+///
+/// `Ok(None)` means "no storage key at all" — the caller decides what
+/// that means (CreateVolume falls back to `memory://`, NodeStageVolume
+/// rejects it).
+///
+/// # Rules (issue #741)
+///
+/// * In a **volume context**, `storage` is **authoritative**:
+///   `create_volume` wrote the fully resolved URL (backend + prefix +
+///   path pattern) there, so it is used verbatim. This is what keeps
+///   volumes provisioned by older driver versions byte-identical —
+///   their `prefix` keeps being ignored instead of silently
+///   relocating live data to a new key prefix underneath the running
+///   pod.
+/// * Everywhere else the URL is **unresolved**: the prefix and the
+///   path pattern are joined onto it, in that order.
+///
+/// A `prefix` or `pathPattern` sitting next to an authoritative
+/// `storage` but not part of the resolved URL is reported as a
+/// warning — that parameter was dropped.
+fn resolve_storage_url(
+    params: &HashMap<String, String>,
+    source: ParamSource,
+    pvc_name: &str,
+    pvc_ns: &str,
+) -> Result<Option<String>, Status> {
+    let Some((key, base)) = find_storage_key(params) else {
+        return Ok(None);
+    };
+
+    if source == ParamSource::VolumeContext && key == "storage" {
+        warn_if_unresolved(params, &base, pvc_name, pvc_ns);
+        return Ok(Some(base));
+    }
+
+    let prefix = prefix_of(params);
+    let pattern = params
+        .get(PATH_PATTERN_KEY)
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .map(|v| v.to_string());
+
+    // A placeholder can only be expanded when we know the PVC
+    // identity. Guessing would silently produce a wrong key path.
+    for (label, value) in [("prefix", &prefix), ("pathPattern", &pattern)] {
+        if let Some(v) = value {
+            if has_pvc_placeholder(v) && pvc_name.is_empty() {
+                return Err(Status::invalid_argument(format!(
+                    "{label} '{v}' needs the PVC identity parameters \
+                     ('{PVC_NAME_KEY}' / '{PVC_NAMESPACE_KEY}')"
+                )));
+            }
+        }
+    }
+
+    // Append the prefix, then the path pattern.
+    let mut url = base;
+    let mut joined = false;
+    if let Some(p) = &prefix {
+        url = join_url(&url, &expand_path_pattern(p, pvc_name, pvc_ns));
+        joined = true;
+    }
+    if let Some(pattern) = &pattern {
+        url = join_url(&url, &expand_path_pattern(pattern, pvc_name, pvc_ns));
+        joined = true;
+    }
+    if joined {
+        // Drop a trailing slash so the resolved URL — and therefore
+        // the volume id — doesn't depend on whether the user wrote
+        // `data/2026` or `data/2026/`.
+        url = url.trim_end_matches('/').to_string();
+    }
+    Ok(Some(url))
+}
+
+// ============================================================
 // gRPC Logging Interceptor
 // ============================================================
 
@@ -165,30 +411,34 @@ impl controller_server::Controller for ControllerService {
             .cloned()
             .unwrap_or_else(|| "default".to_string());
 
-        let storage = params
-            .get("storage")
-            .or_else(|| params.get("storageUrl"))
-            .cloned()
-            .unwrap_or_else(|| format!("memory://{}", name));
-
-        // Apply pathPattern if present
-        let storage_url = if let Some(pattern) = params.get("pathPattern") {
-            if !pattern.is_empty() {
-                let suffix = expand_path_pattern(pattern, &pvc_name, &pvc_ns);
-                format!(
-                    "{}/{}",
-                    storage.trim_end_matches('/'),
-                    suffix.trim_start_matches('/')
-                )
-            } else {
-                storage.clone()
-            }
-        } else {
-            storage.clone()
-        };
+        // Issue #741: resolve the backend URL through the shared
+        // resolver so the controller stage and the node stage can
+        // never disagree about which parameter wins. Before this,
+        // `storage-url` was understood here but *not* in
+        // `parse_volume_context`, and a StorageClass using it fell
+        // back to `memory://<name>` — silently.
+        let storage_url =
+            match resolve_storage_url(&params, ParamSource::StorageClass, &pvc_name, &pvc_ns)? {
+                Some(url) => url,
+                None => {
+                    // No storage parameter at all — fall back to the
+                    // in-memory backend (documented behaviour, issue
+                    // #743). Warn, because a StorageClass that carries a
+                    // storage parameter under a name we don't recognise
+                    // lands here too and gets an ephemeral volume.
+                    tracing::warn!(
+                        volume = %name,
+                        "no storage parameter found — falling back to memory://"
+                    );
+                    format!("memory://{}", name)
+                }
+            };
 
         let volume_id = encode_volume_id(&storage_url);
         let mut ctx = params.clone();
+        // The resolved URL goes back into the context under
+        // `storage`, so the node stage mounts exactly what the
+        // controller stage decided (and treats it as authoritative).
         ctx.insert("storage".to_string(), storage_url.clone());
 
         tracing::info!(volume_id, storage=%storage_url, capacity, pvc=%pvc_name, ns=%pvc_ns, "create_volume");
@@ -465,13 +715,38 @@ impl node_server::Node for NodeService {
             ));
         }
 
-        // Already mounted? Skip
+        // Already mounted? Only if it is the same volume.
+        //
+        // Issue #747: the short-circuit used to run first and only
+        // asked "is there a mount at this path?". Without the storage
+        // URL the driver cannot tell whether that mount is *this*
+        // volume's — so a staging path reused for another volume
+        // (re-created PV with the same name, inline ephemeral volume
+        // whose backend changed) silently served the previous
+        // volume's data, and both RPCs reported success.
         if is_mountpoint(&staging_path) {
-            tracing::info!(volume_id, staging=%staging_path, "stage already mounted");
+            match parse_volume_context(&vol_ctx, &volume_id) {
+                Ok((storage_url, _, _)) => {
+                    let existing =
+                        mntrs::cmd::mount::classify_existing_mount(&staging_path, &storage_url);
+                    classify_staged(existing, &staging_path, &storage_url)?;
+                }
+                Err(e) => {
+                    // A volume context we cannot parse means we cannot
+                    // *verify* the backend — it is not a reason to
+                    // fail an idempotent retry that used to succeed.
+                    tracing::warn!(
+                        volume_id,
+                        error=%e,
+                        "cannot verify the backend of an already-mounted staging path"
+                    );
+                }
+            }
             return Ok(Response::new(NodeStageVolumeResponse::default()));
         }
 
         let (storage_url, read_only, mut opts) = parse_volume_context(&vol_ctx, &volume_id)?;
+
         let _volume_id = encode_volume_id(&storage_url);
         let _ = std::fs::create_dir_all(&staging_path);
 
@@ -657,6 +932,31 @@ impl node_server::Node for NodeService {
 
         // Idempotency: already published to this target?
         if is_mountpoint(&target_path) {
+            // The bind mount at `target_path` sources the staging
+            // path, so what the pod ends up reading is whatever is
+            // mounted at the *staging* path. Check that it serves
+            // this volume's backend before handing it over — the
+            // same reuse hazard as NodeStageVolume (issue #747).
+            match parse_volume_context(&req.volume_context, &volume_id) {
+                Ok((storage_url, _, _)) => {
+                    let existing = mntrs::cmd::mount::classify_existing_mount(
+                        &staging_target_path,
+                        &storage_url,
+                    );
+                    classify_staged(existing, &staging_target_path, &storage_url)?;
+                }
+                Err(e) => {
+                    // The publish path does not need the volume
+                    // context otherwise. A context we cannot parse
+                    // only means we cannot *verify* the backend —
+                    // it is not a reason to fail an idempotent retry.
+                    tracing::warn!(
+                        volume_id,
+                        error=%e,
+                        "cannot verify the staging backend for an already-published target"
+                    );
+                }
+            }
             tracing::info!(volume_id, target=%target_path, "already mounted (bind)");
             // Reflect this in our internal map so a later
             // unpublish for the same volume_id works
@@ -869,7 +1169,8 @@ impl node_server::Node for NodeService {
         // "Error: Internal statvfs..." with no
         // daemon-side breadcrumb to chase. Warn-level
         // so flapping ENOENT (e.g. mid-unmount) shows
-        // up at default RUST_LOG=info.
+        // up without the operator having to set RUST_LOG
+        // (see the default filter in main()).
         let stat = rustix::fs::statvfs(target_path.as_str()).map_err(|e| {
             tracing::warn!(
                 target = %target_path,
@@ -1072,13 +1373,13 @@ async fn drain_writebacks(timeout: std::time::Duration) {
 
 /// Expand pathPattern placeholders like ${.PVC.namespace}/${.PVC.name}
 fn expand_path_pattern(pattern: &str, pvc_name: &str, pvc_namespace: &str) -> String {
+    // The `${.PVC.namespace}/${.PVC.name}` case needs no special
+    // handling: replacing `${.PVC.namespace}` first already turns it
+    // into "<ns>/${.PVC.name}", and the second replacement then
+    // finishes the job.
     pattern
         .replace("${.PVC.namespace}", pvc_namespace)
         .replace("${.PVC.name}", pvc_name)
-        .replace(
-            "${.PVC.namespace}/${.PVC.name}",
-            &format!("{}/{}", pvc_namespace, pvc_name),
-        )
 }
 
 /// Inject MNTRS_* environment variables as mount options
@@ -1095,19 +1396,22 @@ fn parse_volume_context(
     ctx: &HashMap<String, String>,
     volume_id: &str,
 ) -> Result<(String, bool, HashMap<String, String>), Status> {
-    let storage = ctx
-        .get("storage")
-        .or_else(|| ctx.get("storageUrl"))
-        .or_else(|| ctx.get("storage-url"))
-        .ok_or_else(|| Status::invalid_argument("volume context missing 'storage' key"))?
-        .clone();
+    // Issue #741: the same resolver the controller stage uses, so the
+    // two stages can never disagree about which parameter wins or
+    // about how the prefix / path pattern are joined.
+    let (pvc_name, pvc_ns) = pvc_identity(ctx, "");
+    let storage = resolve_storage_url(ctx, ParamSource::VolumeContext, &pvc_name, &pvc_ns)?
+        .ok_or_else(|| Status::invalid_argument("volume context missing 'storage' key"))?;
 
     let read_only = ctx.get("readOnly").map(|v| v == "true").unwrap_or(false);
 
     let mut opts = HashMap::new();
     for (k, v) in ctx {
         match k.as_str() {
-            "storage" | "storageUrl" | "storage-url" | "readOnly" | "prefix" | "path" => continue,
+            // Storage / layout parameters are consumed by the
+            // resolver above — they are not mount options.
+            "storage" | "storageUrl" | "storage-url" | "readOnly" | "prefix" | "path"
+            | "pathPattern" => continue,
             _ => {
                 opts.insert(k.clone(), v.clone());
             }
@@ -1116,6 +1420,67 @@ fn parse_volume_context(
 
     let _ = volume_id; // used for logging, not logic
     Ok((storage, read_only, opts))
+}
+
+/// Decide what to do about a mount that already exists at a path.
+///
+/// Issue #747: the "already mounted" short-circuits in `NodeStageVolume`
+/// and `NodePublishVolume` only asked "is there a mount at this path?"
+/// — never "is it a mount of *this* volume?". The registry already
+/// records the storage URL of every mount, so the question can be
+/// answered; this function turns the answer into a CSI status.
+///
+/// The decision is split out from the handlers so it can be
+/// unit-tested without a filesystem.
+fn classify_staged(
+    existing: mntrs::cmd::mount::ExistingMount,
+    staging_path: &str,
+    storage_url: &str,
+) -> Result<(), Status> {
+    use mntrs::cmd::mount::ExistingMount;
+    match existing {
+        ExistingMount::SameVolume => {
+            tracing::info!(
+                staging=%staging_path,
+                storage=%storage_url,
+                "stage already mounted"
+            );
+            Ok(())
+        }
+        ExistingMount::DifferentVolume { mounted } => {
+            tracing::warn!(
+                staging=%staging_path,
+                requested=%storage_url,
+                mounted=%mounted,
+                "staging path is already mounted from a different backend"
+            );
+            eprintln!(
+                "mntrs-csi: {staging_path} is already mounted from a different backend \
+                 ({mounted}); refusing to hand it to a volume that wants {storage_url}"
+            );
+            Err(Status::failed_precondition(format!(
+                "staging path {staging_path} is already mounted from a different backend \
+                 ({mounted}); refusing to reuse it for {storage_url}"
+            )))
+        }
+        ExistingMount::Unregistered => {
+            // The registry is per-user; a mount made by another
+            // process (or before the registry existed) leaves no row.
+            // We cannot prove it is the same volume — say so loudly,
+            // but do not break the retry path.
+            tracing::warn!(
+                staging=%staging_path,
+                storage=%storage_url,
+                "staging path is already mounted but the mount registry has no record \
+                 of it — assuming it is the same volume"
+            );
+            eprintln!(
+                "mntrs-csi: {staging_path} is already mounted but not in the mount \
+                 registry; assuming it is the same volume ({storage_url})"
+            );
+            Ok(())
+        }
+    }
 }
 
 /// Resolve the CSI socket path with three precedence levels.
@@ -1171,9 +1536,37 @@ struct Cli {
     socket_dir: Option<String>,
 }
 
+/// Default log filter spec for the CSI driver.
+///
+/// The driver's own events are lifecycle-level (create / stage / publish /
+/// unpublish), so they are worth seeing without configuration. The `mntrs`
+/// library's warnings fire per I/O operation and would flood the pod log,
+/// so they stay at ERROR. RUST_LOG overrides this entirely.
+const DEFAULT_LOG_FILTER: &str = "mntrs_csi=info,error";
+
+/// Build the driver's log filter.
+///
+/// `tracing_subscriber::fmt::init()` uses `EnvFilter::from_default_env()`,
+/// whose default is `LevelFilter::ERROR` — so every `tracing::warn!` in
+/// this binary was invisible unless RUST_LOG was set, and nothing in the
+/// shipped manifests sets it. The default was therefore *less* strict than
+/// the code it governed: the warnings exist, they just never print.
+///
+/// This matters for issue #741 (a dropped provisioning parameter has to be
+/// loud) and issue #747 (a mount that silently did nothing has to be
+/// visible).
+fn log_filter() -> tracing_subscriber::EnvFilter {
+    match std::env::var("RUST_LOG") {
+        Ok(v) if !v.trim().is_empty() => tracing_subscriber::EnvFilter::builder().parse_lossy(v),
+        _ => tracing_subscriber::EnvFilter::builder().parse_lossy(DEFAULT_LOG_FILTER),
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
+    tracing_subscriber::fmt()
+        .with_env_filter(log_filter())
+        .init();
     let cli = Cli::parse();
     let node_id = cli.node_id;
 
@@ -1205,57 +1598,305 @@ mod tests {
     use std::collections::HashMap;
 
     // ============================================================
-    // volume_context 解析
+    // StorageClass parameter resolution (issue #741)
+    //
+    // These call the production resolver and the production gRPC
+    // handlers. The previous versions of these tests re-implemented
+    // the join logic inline and asserted their own copy of it — they
+    // stayed green while the feature did not exist at all.
     // ============================================================
 
+    /// Run the real `create_volume` handler and return
+    /// `(volume_id, volume_context)`.
+    async fn create_volume(params: &[(&str, &str)]) -> (String, HashMap<String, String>) {
+        use super::csi::controller_server::Controller;
+        use super::csi::CreateVolumeRequest;
+        use super::ControllerService;
+
+        let mut p = HashMap::new();
+        for (k, v) in params {
+            p.insert(k.to_string(), v.to_string());
+        }
+        let req = tonic::Request::new(CreateVolumeRequest {
+            name: "pvc-123".to_string(),
+            parameters: p,
+            ..Default::default()
+        });
+        let resp = ControllerService
+            .create_volume(req)
+            .await
+            .expect("create_volume failed");
+        let vol = resp.into_inner().volume.expect("no volume in response");
+        (vol.volume_id, vol.volume_context)
+    }
+
+    // ============================================================
+    // Already-mounted classification (issue #747)
+    //
+    // NodeStageVolume / NodePublishVolume short-circuit on "is there
+    // a mount at this path?". Before #747 they never asked whether
+    // that mount served *this* volume's backend, so a staging path
+    // reused for another volume silently served the previous volume's
+    // data and both RPCs reported success.
+    // ============================================================
+
+    /// A staging path that is already mounted from a *different*
+    /// backend must be refused, and the refusal must name the backend
+    /// that is actually there — otherwise the operator sees a bare
+    /// "failed precondition" with no way to tell which mount to tear
+    /// down.
     #[test]
-    fn parse_storage_key_priority() {
+    fn a_staging_path_with_a_different_backend_is_refused() {
+        let err = super::classify_staged(
+            mntrs::cmd::mount::ExistingMount::DifferentVolume {
+                mounted: "s3://other-bucket".to_string(),
+            },
+            "/var/lib/kubelet/staging/pvc-1",
+            "s3://my-bucket",
+        )
+        .expect_err("a different backend must not be handed to this volume");
+        assert_eq!(
+            err.code(),
+            tonic::Code::FailedPrecondition,
+            "a backend mismatch is a precondition failure, not an internal error"
+        );
+        assert!(
+            err.message().contains("s3://other-bucket"),
+            "the error must name the mounted backend, got: {err:?}"
+        );
+        assert!(
+            err.message().contains("s3://my-bucket"),
+            "the error must name the requested backend, got: {err:?}"
+        );
+    }
+
+    /// Re-staging the *same* volume is an idempotent retry: kubelet
+    /// does it on every remount, so it must succeed.
+    #[test]
+    fn the_same_volume_may_be_staged_again() {
+        assert!(
+            super::classify_staged(
+                mntrs::cmd::mount::ExistingMount::SameVolume,
+                "/var/lib/kubelet/staging/pvc-1",
+                "s3://my-bucket",
+            )
+            .is_ok(),
+            "re-staging the same volume must succeed"
+        );
+    }
+
+    /// A mount with no registry row cannot be proven either way. We
+    /// allow it (the alternative breaks the retry path for mounts made
+    /// by another user) but it must not pass silently.
+    #[test]
+    fn an_unregistered_mount_is_allowed() {
+        assert!(
+            super::classify_staged(
+                mntrs::cmd::mount::ExistingMount::Unregistered,
+                "/var/lib/kubelet/staging/pvc-1",
+                "s3://my-bucket",
+            )
+            .is_ok(),
+            "an unregistered mount must not block the stage"
+        );
+    }
+
+    #[test]
+    fn storage_key_priority_is_storage_then_storageurl_then_storage_url() {
         let mut ctx = HashMap::new();
         ctx.insert("storage".to_string(), "s3://b1".to_string());
         ctx.insert("storageUrl".to_string(), "s3://b2".to_string());
         ctx.insert("storage-url".to_string(), "s3://b3".to_string());
 
-        let v = ctx
-            .get("storage")
-            .or_else(|| ctx.get("storageUrl"))
-            .or_else(|| ctx.get("storage-url"));
-        assert_eq!(v.unwrap(), "s3://b1");
+        let url = super::resolve_storage_url(&ctx, super::ParamSource::StorageClass, "pvc", "ns")
+            .expect("resolver failed")
+            .expect("storage key present");
+        assert_eq!(url, "s3://b1");
+    }
+
+    #[tokio::test]
+    async fn storage_url_key_is_honoured_end_to_end() {
+        // Issue #741: `storage-url` used to be understood by
+        // `parse_volume_context` but *not* by `create_volume`, which
+        // fell back to `memory://<name>`. The volume came up empty
+        // and lost every byte on pod restart.
+        let (volume_id, ctx) = create_volume(&[("storage-url", "s3://real-bucket")]).await;
+
+        assert_eq!(
+            ctx.get("storage").map(String::as_str),
+            Some("s3://real-bucket"),
+            "storage-url must reach the volume context"
+        );
+        assert_eq!(volume_id, super::encode_volume_id("s3://real-bucket"));
+        assert!(
+            !volume_id.contains("memory"),
+            "storage-url must not fall back to memory://, got {volume_id}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prefix_is_joined_into_the_storage_url() {
+        // Issue #741: `prefix` used to be dropped on the floor.
+        let (volume_id, ctx) =
+            create_volume(&[("storage", "s3://bucket"), ("prefix", "data/2026/")]).await;
+
+        assert_eq!(
+            ctx.get("storage").map(String::as_str),
+            Some("s3://bucket/data/2026"),
+            "prefix must be joined into the storage URL"
+        );
+        assert_eq!(volume_id, super::encode_volume_id("s3://bucket/data/2026"));
+    }
+
+    #[tokio::test]
+    async fn prefix_and_path_pattern_are_both_applied() {
+        // `prefix` is the fixed prefix, `pathPattern` the per-PVC
+        // suffix. Order: backend + prefix + pattern.
+        let (volume_id, ctx) = create_volume(&[
+            ("storage", "s3://bucket"),
+            ("prefix", "data/2026/"),
+            ("pathPattern", "${.PVC.namespace}/${.PVC.name}"),
+            ("csi.storage.k8s.io/pvc/namespace", "default"),
+            ("csi.storage.k8s.io/pvc/name", "my-pvc"),
+        ])
+        .await;
+
+        assert_eq!(
+            ctx.get("storage").map(String::as_str),
+            Some("s3://bucket/data/2026/default/my-pvc")
+        );
+        assert_eq!(
+            volume_id,
+            super::encode_volume_id("s3://bucket/data/2026/default/my-pvc")
+        );
+    }
+
+    #[tokio::test]
+    async fn path_is_an_alias_for_prefix() {
+        let (_, ctx) = create_volume(&[("storage", "s3://bucket"), ("path", "data/")]).await;
+        assert_eq!(
+            ctx.get("storage").map(String::as_str),
+            Some("s3://bucket/data")
+        );
+    }
+
+    #[tokio::test]
+    async fn no_storage_parameter_falls_back_to_memory() {
+        // Documented behaviour (issue #743): a StorageClass with no
+        // parameters at all provisions an in-memory volume.
+        let (volume_id, ctx) = create_volume(&[]).await;
+        assert_eq!(
+            ctx.get("storage").map(String::as_str),
+            Some("memory://pvc-123")
+        );
+        assert_eq!(volume_id, super::encode_volume_id("memory://pvc-123"));
+    }
+
+    #[tokio::test]
+    async fn controller_and_node_stages_agree_on_the_storage_url() {
+        // The whole point of the shared resolver: the stage that
+        // provisions the volume and the stage that mounts it must
+        // agree on the backend, byte for byte.
+        let (_, ctx) = create_volume(&[
+            ("storage", "s3://bucket"),
+            ("prefix", "data/2026/"),
+            ("pathPattern", "${.PVC.namespace}/${.PVC.name}"),
+            ("csi.storage.k8s.io/pvc/namespace", "default"),
+            ("csi.storage.k8s.io/pvc/name", "my-pvc"),
+        ])
+        .await;
+
+        let (storage, _read_only, _opts) =
+            super::parse_volume_context(&ctx, "volume-id").expect("parse_volume_context failed");
+        assert_eq!(storage, "s3://bucket/data/2026/default/my-pvc");
     }
 
     #[test]
-    fn parse_storage_url_with_prefix() {
+    fn old_volume_context_is_left_untouched() {
+        // Backward compatibility: a context provisioned by an older
+        // driver version already carries a resolved `storage` URL
+        // (plus the raw prefix / path pattern it was created with).
+        // It must keep resolving to exactly the same backend — the
+        // prefix stays ignored rather than relocating live data.
         let mut ctx = HashMap::new();
-        ctx.insert("storage".to_string(), "s3://bucket".to_string());
+        ctx.insert("storage".to_string(), "s3://bucket/default/pvc".to_string());
+        ctx.insert("prefix".to_string(), "data/2026/".to_string());
+        ctx.insert(
+            "pathPattern".to_string(),
+            "${.PVC.namespace}/${.PVC.name}".to_string(),
+        );
+        ctx.insert(
+            "csi.storage.k8s.io/pvc/namespace".to_string(),
+            "default".to_string(),
+        );
+        ctx.insert("csi.storage.k8s.io/pvc/name".to_string(), "pvc".to_string());
+
+        let (storage, _read_only, _opts) =
+            super::parse_volume_context(&ctx, "volume-id").expect("parse_volume_context failed");
+        assert_eq!(storage, "s3://bucket/default/pvc");
+    }
+
+    #[test]
+    fn unresolved_storage_url_gets_the_prefix_joined() {
+        // A context that carries `storage-url` (no `storage`) is not
+        // resolved yet, so the prefix and the path pattern apply.
+        let mut ctx = HashMap::new();
+        ctx.insert("storage-url".to_string(), "s3://bucket".to_string());
         ctx.insert("prefix".to_string(), "data/2026/".to_string());
 
-        let storage = ctx.get("storage").unwrap();
-        let prefix = ctx.get("prefix").unwrap();
-        let url = format!(
-            "{}/{}",
-            storage.trim_end_matches('/'),
-            prefix.trim_start_matches('/')
-        );
-        assert_eq!(url, "s3://bucket/data/2026/");
+        let (storage, _read_only, _opts) =
+            super::parse_volume_context(&ctx, "volume-id").expect("parse_volume_context failed");
+        assert_eq!(storage, "s3://bucket/data/2026");
     }
 
     #[test]
-    fn parse_storage_url_no_prefix() {
+    fn layout_parameters_do_not_leak_into_mount_options() {
         let mut ctx = HashMap::new();
         ctx.insert("storage".to_string(), "s3://bucket".to_string());
-        let storage = ctx.get("storage").unwrap();
-        assert_eq!(storage, "s3://bucket");
+        ctx.insert("prefix".to_string(), "data/".to_string());
+        ctx.insert("path".to_string(), "other/".to_string());
+        ctx.insert("pathPattern".to_string(), "${.PVC.name}".to_string());
+        ctx.insert("readOnly".to_string(), "true".to_string());
+        ctx.insert("cache-dir".to_string(), "/var/cache/mntrs".to_string());
+
+        let (_storage, read_only, opts) =
+            super::parse_volume_context(&ctx, "volume-id").expect("parse_volume_context failed");
+
+        assert!(read_only);
+        assert_eq!(
+            opts.get("cache-dir").map(String::as_str),
+            Some("/var/cache/mntrs")
+        );
+        for leaked in [
+            "storage",
+            "storageUrl",
+            "storage-url",
+            "prefix",
+            "path",
+            "pathPattern",
+            "readOnly",
+        ] {
+            assert!(
+                !opts.contains_key(leaked),
+                "'{leaked}' must not become a mount option"
+            );
+        }
     }
 
     #[test]
     fn parse_read_only_flag() {
         let mut ctx = HashMap::new();
+        ctx.insert("storage".to_string(), "s3://bucket".to_string());
         ctx.insert("readOnly".to_string(), "true".to_string());
-        let ro = ctx.get("readOnly").map(|v| v == "true").unwrap_or(false);
+        let (_storage, ro, _opts) =
+            super::parse_volume_context(&ctx, "volume-id").expect("parse_volume_context failed");
         assert!(ro);
 
         let mut ctx2 = HashMap::new();
+        ctx2.insert("storage".to_string(), "s3://bucket".to_string());
         ctx2.insert("readOnly".to_string(), "false".to_string());
-        let ro2 = ctx2.get("readOnly").map(|v| v == "true").unwrap_or(false);
+        let (_storage, ro2, _opts) =
+            super::parse_volume_context(&ctx2, "volume-id").expect("parse_volume_context failed");
         assert!(!ro2);
     }
 
@@ -1455,4 +2096,80 @@ s3fs /a/pvc-3/s3mount fuse s3fs rw 0 0
             "/run/csi/foo.sock"
         );
     }
+
+    // ============================================================
+    // Log visibility (issue #741 / #747)
+    //
+    // `fmt::init()` defaults to LevelFilter::ERROR, so every
+    // warn!/info! in this binary was invisible unless RUST_LOG was
+    // set — and nothing in the shipped manifests sets it. The
+    // warnings that make a dropped parameter or a silent no-op
+    // mount visible existed but never printed. These tests pin the
+    // default filter that fixes that.
+    // ============================================================
+
+    /// Counts the events that reach the subscriber.
+    struct EventCounter(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventCounter {
+        fn on_event(
+            &self,
+            _event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Record how many events the default filter lets through.
+    fn record<F: FnOnce()>(emit: F) -> usize {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry()
+            .with(EventCounter(count.clone()))
+            .with(super::log_filter());
+        tracing::subscriber::with_default(subscriber, emit);
+        count.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn default_filter_keeps_the_driver_own_events_visible() {
+        // The driver's own target must not be filtered out at ERROR:
+        // the dropped-parameter warning in #741 and the "stage already
+        // mounted" line in #747 are the operator's only breadcrumb.
+        let driver_info = record(|| {
+            tracing::event!(target: "mntrs_csi", tracing::Level::INFO, "probe");
+        });
+        let driver_warn = record(|| {
+            tracing::event!(target: "mntrs_csi", tracing::Level::WARN, "probe");
+        });
+        assert_eq!(driver_info, 1, "the driver's own INFO events must survive");
+        assert_eq!(driver_warn, 1, "the driver's own WARN events must survive");
+    }
+
+    #[test]
+    fn default_filter_keeps_the_library_at_error() {
+        // The `mntrs` library warns per I/O operation; letting those
+        // through by default would flood the pod log. Errors are never
+        // filtered out.
+        let lib_info = record(|| {
+            tracing::event!(target: "mntrs::cmd::mount", tracing::Level::INFO, "probe");
+        });
+        let lib_error = record(|| {
+            tracing::event!(target: "mntrs::cmd::mount", tracing::Level::ERROR, "probe");
+        });
+        assert_eq!(lib_info, 0, "library INFO events must stay filtered out");
+        assert_eq!(
+            lib_error, 1,
+            "library ERROR events must never be filtered out"
+        );
+    }
 }
+
+// `pathPattern` expansion tests (issue #742). Kept in their own file
+// so they don't collide with the tests in `mod tests`.
+#[cfg(test)]
+mod path_pattern_test;

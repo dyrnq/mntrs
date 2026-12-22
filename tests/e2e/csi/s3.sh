@@ -67,6 +67,15 @@ E2E_PV_NAME="${E2E_PV_NAME:-mntrs-csi-e2e-pv}"
 E2E_PVC_NAME="${E2E_PVC_NAME:-mntrs-csi-e2e-pvc}"
 E2E_POD_NAME="${E2E_POD_NAME:-mntrs-csi-e2e}"
 E2E_VOLUME_ID="${E2E_VOLUME_ID:-e2e-vol}"
+# Key prefix used by the dynamically provisioned StorageClass (issue
+# #741). The driver's `prefix` parameter is joined between the backend
+# URL and the per-PVC path pattern, so the dynamic volume is rooted at
+# s3://<bucket>/<DYN_PREFIX>.
+DYN_PREFIX="${DYN_PREFIX:-csi-e2e-dyn}"
+# The PVC the dynamic StorageClass provisions. `pathPattern` expands to
+# the PVC's namespace and name (issue #742), so the object seeding in
+# phase 4 needs them before the PVC even exists.
+DYN_PVC_NAME="${DYN_PVC_NAME:-mntrs-csi-e2e-dyn}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." >/dev/null 2>&1 && pwd)"
@@ -348,6 +357,18 @@ spec:
           if c != 200: raise SystemExit(f"create bucket failed: {c}")
           c = req("PUT", "/${MINIO_BUCKET}/pre-existing.txt", b"hello from csi e2e\n")
           if c != 200: raise SystemExit(f"upload failed: {c}")
+          # The dynamically provisioned volume is rooted at
+          # s3://<bucket>/<DYN_PREFIX> (issue #741) — seed it too, so
+          # the dynamic pod sees a pre-existing file there.
+          c = req("PUT", "/${MINIO_BUCKET}/${DYN_PREFIX}/pre-existing.txt", b"hello from csi e2e\n")
+          if c != 200: raise SystemExit(f"prefixed upload failed: {c}")
+          # With `pathPattern` the dynamic volume is rooted one level
+          # deeper: s3://<bucket>/<DYN_PREFIX>/<namespace>/<pvc>
+          # (issue #742). Seed that path as well, otherwise the
+          # dynamic pod mounts an empty volume and the "pre-existing
+          # file" assertions would prove nothing.
+          c = req("PUT", "/${MINIO_BUCKET}/${DYN_PREFIX}/${E2E_NAMESPACE}/${DYN_PVC_NAME}/pre-existing.txt", b"hello from csi e2e\n")
+          if c != 200: raise SystemExit(f"path-pattern upload failed: {c}")
           print("bucket + pre-existing.txt ready")
 EOF
 ${KUBECTL} -n "${MINIO_NAMESPACE}" wait --for=condition=Complete job/create-bucket --timeout=60s
@@ -462,7 +483,6 @@ ${KUBECTL} -n "${E2E_NAMESPACE}" delete pvc "${E2E_PVC_NAME}" --ignore-not-found
 ${KUBECTL} delete pv "${E2E_PV_NAME}" --ignore-not-found 2>/dev/null
 
 DYN_SC_NAME="mntrs-dyn-e2e"
-DYN_PVC_NAME="mntrs-csi-e2e-dyn"
 # shellcheck disable=SC2034  # reserved for future use
 DYN_PV_NAME="mntrs-csi-e2e-dyn-pv"
 DYN_POD_NAME="mntrs-csi-e2e-dyn"
@@ -477,6 +497,14 @@ reclaimPolicy: Delete
 volumeBindingMode: Immediate
 parameters:
   storage: "s3://${MINIO_BUCKET}"
+  # Issue #741: the prefix is joined between the backend URL and the
+  # per-PVC path pattern. Before this fix it was silently dropped and
+  # the volume was rooted at the bucket root.
+  prefix: "${DYN_PREFIX}"
+  # Issue #742: the path pattern is the per-PVC suffix. It expands to
+  # the PVC's namespace and name — the csi-provisioner passes them in
+  # as request parameters (--extra-create-metadata).
+  pathPattern: "\${.PVC.namespace}/\${.PVC.name}"
   region: "us-east-1"
   endpoint: "${MINIO_ENDPOINT}"
   access-key: "${MINIO_ROOT_USER}"
@@ -514,6 +542,29 @@ log "  volumeHandle: ${PV_HANDLE}"
 [[ -n "${PV_HANDLE}" ]] || fail "dynamic PV has empty volumeHandle"
 PV_EP=$(${KUBECTL} get pv "${PV_NAME}" -o jsonpath='{.spec.csi.volumeAttributes.endpoint}')
 assert_in "dynamic PV inherited endpoint param" "9000" "${PV_EP}"
+# Issue #741: the resolved storage URL — backend + prefix — has to
+# reach the volume context. Before the fix the `prefix` parameter was
+# dropped and this URL was the bare bucket.
+PV_STORAGE=$(${KUBECTL} get pv "${PV_NAME}" -o jsonpath='{.spec.csi.volumeAttributes.storage}')
+log "  resolved storage URL: ${PV_STORAGE}"
+assert_in "dynamic PV storage URL includes the prefix" \
+    "s3://${MINIO_BUCKET}/${DYN_PREFIX}" "${PV_STORAGE}"
+# Issue #742: the path pattern expands to the PVC's namespace and name.
+# The full URL — backend + prefix + expanded pattern — is what the node
+# stage mounts, so this is the assertion that the expansion actually
+# happened with the *real* PVC identity, not just with a literal.
+EXPECTED_STORAGE="s3://${MINIO_BUCKET}/${DYN_PREFIX}/${E2E_NAMESPACE}/${DYN_PVC_NAME}"
+assert_in "dynamic PV storage URL expands the pathPattern" \
+    "${EXPECTED_STORAGE}" "${PV_STORAGE}"
+# The provisioner hands the PVC identity to the driver as request
+# parameters (--extra-create-metadata); they have to survive into the
+# volume context.
+PV_PVC_NAME=$(${KUBECTL} get pv "${PV_NAME}" -o jsonpath='{.spec.csi.volumeAttributes.csi\.storage\.k8s\.io/pvc/name}')
+assert_in "dynamic PV volume context carries the PVC name" \
+    "${DYN_PVC_NAME}" "${PV_PVC_NAME}"
+PV_PVC_NS=$(${KUBECTL} get pv "${PV_NAME}" -o jsonpath='{.spec.csi.volumeAttributes.csi\.storage\.k8s\.io/pvc/namespace}')
+assert_in "dynamic PV volume context carries the PVC namespace" \
+    "${E2E_NAMESPACE}" "${PV_PVC_NS}"
 
 log "  creating test pod ${DYN_POD_NAME}..."
 cat <<EOF | ${KUBECTL} apply -f -
