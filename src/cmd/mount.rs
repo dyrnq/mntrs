@@ -1422,7 +1422,7 @@ pub fn mount(
         dir_listers: dashmap::DashMap::new(),
         // Issue #38: empty pending set; populated on
         // first flush/release.
-        writeback_pending: std::sync::Arc::new(dashmap::DashSet::new()),
+        writeback_pending: std::sync::Arc::new(dashmap::DashMap::new()),
         // Issue #670: off-mode per-path pending write buffers.
         // Empty in the disk-backed modes; populated by the
         // off-mode open/create paths.
