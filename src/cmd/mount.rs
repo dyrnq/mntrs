@@ -150,6 +150,82 @@ pub fn read_mounts() -> Vec<MountInfo> {
         .collect()
 }
 
+/// What the mounts registry says about a mount that already exists at
+/// a path.
+///
+/// Issue #747: "there is a mount at this path" is not the same thing
+/// as "there is a mount of *this volume* at this path". The registry
+/// has always recorded the storage URL of every mount, so the
+/// question was answerable — it just was not being asked, and the
+/// answer ("same volume" vs "somebody else's volume") decided
+/// whether a pod got its own data or another volume's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExistingMount {
+    /// The registry records a mount at this path serving exactly the
+    /// requested storage URL: an idempotent retry of the same volume.
+    SameVolume,
+    /// The registry records a mount at this path serving a *different*
+    /// storage URL.
+    DifferentVolume {
+        /// The storage URL that is actually mounted there.
+        mounted: String,
+    },
+    /// The path is mounted, but the registry has no row for it — the
+    /// mount was made by another process, another user, or before the
+    /// registry existed (or its file was lost).
+    Unregistered,
+}
+
+impl ExistingMount {
+    /// The decision itself, split out from the registry lookup so it
+    /// can be unit-tested without a filesystem.
+    pub fn classify(registered: Option<&str>, requested: &str) -> Self {
+        match registered {
+            None => ExistingMount::Unregistered,
+            Some(mounted) if storage_urls_match(mounted, requested) => ExistingMount::SameVolume,
+            Some(mounted) => ExistingMount::DifferentVolume {
+                mounted: mounted.to_string(),
+            },
+        }
+    }
+}
+
+/// Do two storage URLs denote the same backend?
+///
+/// The registry stores the URL after `redact_storage_url()` — the
+/// userinfo is stripped so credentials do not land in a world-readable
+/// file — so the requested URL has to be redacted the same way before
+/// the two are compared. Trailing slashes are ignored: the same
+/// backend written as `s3://b` and `s3://b/` is the same backend.
+fn storage_urls_match(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        crate::util::redact_storage_url(s)
+            .trim_end_matches('/')
+            .to_string()
+    };
+    norm(a) == norm(b)
+}
+
+/// The storage URL the mounts registry records for `mountpoint`, if
+/// it has a row for it.
+///
+/// The mountpoint is canonicalized the same way `record_mount`
+/// canonicalizes it, so the lookup matches the row byte-for-byte
+/// (issue #384).
+pub fn registered_storage(mountpoint: &str) -> Option<String> {
+    let canon = crate::util::canonicalize_mountpoint(mountpoint);
+    read_mounts()
+        .into_iter()
+        .find(|m| m.mountpoint == canon)
+        .map(|m| m.storage)
+}
+
+/// Classify the mount that already exists at `mountpoint` against the
+/// storage URL that was requested for it.
+pub fn classify_existing_mount(mountpoint: &str, requested_storage: &str) -> ExistingMount {
+    ExistingMount::classify(registered_storage(mountpoint).as_deref(), requested_storage)
+}
+
 fn record_mount(storage: &str, mountpoint: &str, read_only: bool) {
     let path = mounts_db();
     // Bug 26: bare .unwrap() replaced with .expect() so a
@@ -567,10 +643,57 @@ pub fn mount_internal(
         map.insert(mountpoint.to_string(), cache_dir.clone());
     }
 
-    // Idempotency: if already mounted, return success
+    // Idempotency: if already mounted, return success — but only when
+    // the mount there serves the backend we were asked for.
+    //
+    // Issue #747: the old check only looked at the *path*. "There is
+    // a mount at this path" is not the same as "there is a mount of
+    // this volume at this path": a re-created PV with the same name,
+    // an inline ephemeral volume whose backend changed, or a staging
+    // path reused for another volume all hit this path, and the old
+    // code handed back the previous volume's mount as if it were ours.
     if is_mount_point(mountpoint) {
-        tracing::info!(mountpoint, "already mounted, skipping");
-        return Ok(());
+        match classify_existing_mount(mountpoint, storage_url) {
+            ExistingMount::SameVolume => {
+                tracing::info!(mountpoint, storage=%storage_url, "already mounted, skipping");
+                return Ok(());
+            }
+            ExistingMount::DifferentVolume { mounted } => {
+                tracing::warn!(
+                    mountpoint,
+                    requested=%storage_url,
+                    mounted=%mounted,
+                    "already mounted from a different backend"
+                );
+                eprintln!(
+                    "mntrs: {mountpoint} is already mounted from a different backend \
+                     ({mounted}); refusing to reuse it for {storage_url}"
+                );
+                return Err(anyhow!(
+                    "{mountpoint} is already mounted from a different backend \
+                     ({mounted}); refusing to reuse it for {storage_url}"
+                ));
+            }
+            ExistingMount::Unregistered => {
+                // We cannot prove it is the same volume — the
+                // registry is per-user and the mount may predate it.
+                // Say so loudly, but do not break the retry path: a
+                // legitimate retry can lose the registry (e.g. the
+                // container's writable layer was reset) while the
+                // mount itself is still perfectly good.
+                tracing::warn!(
+                    mountpoint,
+                    storage=%storage_url,
+                    "already mounted, but the mount registry has no record of it — \
+                     assuming it is the same volume"
+                );
+                eprintln!(
+                    "mntrs: {mountpoint} is already mounted but not in the mount \
+                     registry; assuming it is the same volume ({storage_url})"
+                );
+                return Ok(());
+            }
+        }
     }
 
     // Stale mount cleanup: unmount any leftover from previous crashes
@@ -3898,6 +4021,161 @@ mod volname_tests {
         assert_eq!(
             derive_macos_volname("/Volumes/foo", Some("backup")),
             "backup"
+        );
+    }
+}
+
+// ─── already-mounted classification (issue #747) ─────────────────────
+//
+// "There is a mount at this path" and "there is a mount of *this
+// volume* at this path" are two different questions. Before #747 the
+// second one was silently answered "yes" whenever the first one was
+// "yes" — the CSI driver handed a staging path that was already
+// serving somebody else's bucket to a pod that wanted its own, and
+// both RPCs reported success.
+//
+// The mount registry (`mounts.txt`) has always recorded the storage
+// URL of every mount, so the question was answerable all along. The
+// tests below pin the classification rules and the registry
+// round-trip, so a later refactor cannot quietly turn "same volume"
+// back into "some mount".
+
+#[cfg(test)]
+mod existing_mount_tests {
+    use super::{ExistingMount, classify_existing_mount, record_mount};
+
+    /// The plain case: the registry row carries exactly the URL that
+    /// was requested.
+    #[test]
+    fn the_same_storage_url_is_the_same_volume() {
+        assert_eq!(
+            ExistingMount::classify(Some("s3://bucket/prefix"), "s3://bucket/prefix"),
+            ExistingMount::SameVolume
+        );
+    }
+
+    /// A row carrying a *different* URL is a different volume. The
+    /// mounted URL travels along in the error so the operator can see
+    /// what is actually there.
+    #[test]
+    fn a_different_storage_url_is_a_different_volume() {
+        assert_eq!(
+            ExistingMount::classify(Some("s3://bucket-a"), "s3://bucket-b"),
+            ExistingMount::DifferentVolume {
+                mounted: "s3://bucket-a".to_string()
+            }
+        );
+    }
+
+    /// No registry row at all is a third, distinct answer: we cannot
+    /// prove anything, so we must not pretend the mount is ours.
+    #[test]
+    fn a_missing_registry_row_is_unregistered() {
+        assert_eq!(
+            ExistingMount::classify(None, "s3://bucket"),
+            ExistingMount::Unregistered
+        );
+    }
+
+    /// The registry stores the URL with its userinfo redacted, so a
+    /// credentialed request must compare equal to the stored row —
+    /// otherwise every credentialed mount would look like a
+    /// "different volume" and would refuse to start.
+    #[test]
+    fn credentials_in_the_url_do_not_make_a_different_volume() {
+        assert_eq!(
+            ExistingMount::classify(
+                Some("s3://***@bucket/prefix"),
+                "s3://AKIAEXAMPLE:wJalrXUtnFEMI@bucket/prefix"
+            ),
+            ExistingMount::SameVolume
+        );
+        // The other way round: the registry row may predate the
+        // redaction (an older mntrs wrote the raw URL).
+        assert_eq!(
+            ExistingMount::classify(
+                Some("s3://AKIAEXAMPLE:wJalrXUtnFEMI@bucket/prefix"),
+                "s3://AKIAEXAMPLE:wJalrXUtnFEMI@bucket/prefix"
+            ),
+            ExistingMount::SameVolume
+        );
+    }
+
+    /// `s3://b` and `s3://b/` are the same backend written two ways.
+    #[test]
+    fn a_trailing_slash_does_not_make_a_different_volume() {
+        assert_eq!(
+            ExistingMount::classify(Some("s3://bucket"), "s3://bucket/"),
+            ExistingMount::SameVolume
+        );
+        assert_eq!(
+            ExistingMount::classify(Some("s3://bucket/prefix/"), "s3://bucket/prefix"),
+            ExistingMount::SameVolume
+        );
+    }
+
+    /// A different *prefix* under the same bucket is a different
+    /// volume — the prefix is what separates one tenant's data from
+    /// another's.
+    #[test]
+    fn a_different_prefix_under_the_same_bucket_is_a_different_volume() {
+        assert_eq!(
+            ExistingMount::classify(Some("s3://bucket/tenant-a"), "s3://bucket/tenant-b"),
+            ExistingMount::DifferentVolume {
+                mounted: "s3://bucket/tenant-a".to_string()
+            }
+        );
+    }
+
+    /// The registry round-trip: record a mount, then ask the
+    /// classifier what is at that path. This is the path the CSI
+    /// driver actually takes (`classify_existing_mount`).
+    #[test]
+    fn the_registry_round_trip_separates_same_from_different() {
+        let _env_lock = crate::util::tests_env_mutex();
+        let home = tempfile::tempdir().unwrap();
+        // SAFETY: set_var/remove_var are unsafe in recent rustc. The
+        // mutex above serializes against any other test touching HOME.
+        unsafe {
+            std::env::set_var("HOME", home.path());
+            std::env::remove_var("XDG_DATA_HOME");
+        }
+        let mnt = home.path().join("mnt");
+        std::fs::create_dir_all(&mnt).unwrap();
+        let mnt = mnt.to_str().unwrap();
+
+        record_mount("s3://bucket-a/prefix", mnt, false);
+
+        assert_eq!(
+            classify_existing_mount(mnt, "s3://bucket-a/prefix"),
+            ExistingMount::SameVolume,
+            "the recorded mount must be recognised as the same volume"
+        );
+        assert_eq!(
+            classify_existing_mount(mnt, "s3://bucket-b/prefix"),
+            ExistingMount::DifferentVolume {
+                mounted: "s3://bucket-a/prefix".to_string()
+            },
+            "a different backend at the same path must be reported as such"
+        );
+    }
+
+    /// A path with no registry row is `Unregistered` — not
+    /// `SameVolume`, and not `DifferentVolume` either.
+    #[test]
+    fn an_unregistered_path_is_not_the_same_volume() {
+        let _env_lock = crate::util::tests_env_mutex();
+        let home = tempfile::tempdir().unwrap();
+        unsafe {
+            std::env::set_var("HOME", home.path());
+            std::env::remove_var("XDG_DATA_HOME");
+        }
+        let mnt = home.path().join("mnt");
+        std::fs::create_dir_all(&mnt).unwrap();
+
+        assert_eq!(
+            classify_existing_mount(mnt.to_str().unwrap(), "s3://bucket-a"),
+            ExistingMount::Unregistered
         );
     }
 }
