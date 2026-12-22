@@ -13,6 +13,11 @@ use tonic::{Request, Response, Status};
 
 mod csi;
 
+// Manifest ↔ driver key-set drift guard (issue #743). Kept in its own
+// file so it does not collide with the tests in `mod tests`.
+#[cfg(test)]
+mod manifest_keys_test;
+
 // ============================================================
 // ControllerPublishVolume bookkeeping (issue #41)
 // ============================================================
