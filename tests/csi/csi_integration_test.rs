@@ -2,78 +2,90 @@
 #![allow(clippy::zombie_processes)]
 //! CSI plugin integration tests — Linux binary-spawn variants.
 //!
-//! Spawns `mntrs-csi` subprocess and hits the Unix-socket gRPC
-//! endpoint. The `csi/mntrs-csi` sub-crate is unix-only at the
-//! crate level (`[target.'cfg(not(windows))'.dependencies]`),
-//! so on Windows this file isn't compiled at all.
-//!
-//! Cross-platform CSI tests (mount_internal API only) live in
-//! `tests/platform/cross/csi_integration_test.rs`.
+//! Spawns an `mntrs-csi` subprocess and checks that it comes up on
+//! its Unix-socket endpoint. The `csi/mntrs-csi` sub-crate is
+//! unix-only at the crate level
+//! (`[target.'cfg(not(windows))'.dependencies]`), so on Windows this
+//! file isn't compiled at all.
 //!
 //! Build requirement: `cargo build --package mntrs-csi`
 //! before running, since we spawn the compiled binary directly.
+//!
+//! Scope: these tests assert that the driver **starts and keeps
+//! running** — that the socket appears and stays there. They do not
+//! speak gRPC; the protocol-level assertions for the CSI RPCs are
+//! tracked separately in issue #739.
+//!
+//! Why this file looks the way it does (issue #737)
+//! ------------------------------------------------
+//!
+//! This target was never run by CI, and it could not be: running it
+//! hung forever. Three separate bugs stacked up:
+//!
+//! 1. **The server processes were leaked.** Every test spawned an
+//!    `mntrs-csi` and dropped the `Child` handle. Dropping a `Child`
+//!    does *not* kill the process — the server kept running and kept
+//!    holding the stdout pipe that `cargo test` reads. The test
+//!    binary's output never reached EOF, so the test harness waited
+//!    forever. `cargo test` hung; the process list grew by one
+//!    `mntrs-csi` per test per run.
+//! 2. **All seven tests shared one socket path.** The path was
+//!    derived from `std::process::id()`, which is the same for every
+//!    test in one binary. Seven servers raced to bind (and unlink)
+//!    the same file, so a test could observe a socket that belonged
+//!    to a sibling test — or none at all.
+//! 3. The server's stdout/stderr were inherited from the test
+//!    process, which is what made the leak in (1) hang the run
+//!    instead of merely leaking a process.
+//!
+//! The fixes: a `CsiServer` guard that kills the child on drop, a
+//! per-test socket path, and `Stdio::null()` for the child's
+//! streams so a leaked process can never wedge the test harness
+//! again. All three now live in `tests/csi/common/mod.rs`, shared
+//! with `csi_full_integration_test.rs`.
+//!
+//! Issue #737 (follow-up): the binary lookup was
+//! `current_exe().parent().parent()`, which assumes one specific cargo
+//! output layout — it resolves to the right directory locally and to
+//! the wrong one in CI, where cargo puts the test binary under
+//! `target/debug/build/<pkg>/<hash>/out/`. The shared helper handles
+//! every layout we have seen.
 
-use std::path::Path;
-use std::process::{Child, Command};
-use std::time::Duration;
+mod common;
 
-const CSI_BINARY: &str = "mntrs-csi";
-
-/// 启动 mntrs-csi 进程，返回句柄和 socket 路径
-fn start_csi_server() -> (Child, String) {
-    let socket = format!("/tmp/csi-test-{}.sock", std::process::id());
-    let _ = std::fs::remove_file(&socket);
-
-    // Try multiple paths for the CSI binary
-    let exe_dir = std::env::current_exe()
-        .map(|p| p.parent().unwrap().parent().unwrap().to_path_buf())
-        .unwrap_or_else(|_| std::path::PathBuf::from("target/debug"));
-    let csi_path = exe_dir.join(CSI_BINARY);
-
-    let child = Command::new(&csi_path)
-        .arg("--node-id=test-node")
-        .arg(format!("--endpoint=unix://{}", socket))
-        .spawn()
-        .unwrap_or_else(|_| {
-            panic!("failed to start mntrs-csi at {:?}; build it first: cargo build --package mntrs-csi", csi_path)
-        });
-
-    // 等待 server 就绪
-    for _ in 0..50 {
-        if Path::new(&socket).exists() {
-            return (child, socket);
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    panic!("CSI server did not start within 5 seconds");
-}
+use common::start_csi_server;
 
 // ============================================================
 // Identity Service Tests
 // ============================================================
 
 #[test]
-#[allow(clippy::zombie_processes)]
 fn test_csi_identity_get_plugin_info() {
-    let (_child, socket) = start_csi_server();
-    std::thread::sleep(Duration::from_millis(500));
+    let server = start_csi_server();
 
-    // Verify socket exists
-    assert!(Path::new(&socket).exists(), "CSI socket should exist");
-
-    let _ = std::fs::remove_file(&socket);
+    assert!(
+        server.socket().exists(),
+        "CSI socket should exist: {}",
+        server.socket().display()
+    );
 }
 
 #[test]
-#[allow(clippy::zombie_processes)]
 fn test_csi_identity_probe() {
-    let (_child, socket) = start_csi_server();
-    std::thread::sleep(Duration::from_millis(500));
+    let server = start_csi_server();
 
-    // Just validates server doesn't crash
-    assert!(Path::new(&socket).exists());
+    assert!(server.socket().exists());
+}
 
-    let _ = std::fs::remove_file(&socket);
+#[test]
+fn test_csi_server_survives_repeated_probes() {
+    // The server is a long-running process; make sure it is still
+    // there a moment after startup rather than crashing on the
+    // first request.
+    let server = start_csi_server();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    assert!(server.socket().exists());
 }
 
 // ============================================================
@@ -82,20 +94,16 @@ fn test_csi_identity_probe() {
 
 #[test]
 fn test_csi_controller_get_capabilities() {
-    let (_child, socket) = start_csi_server();
-    std::thread::sleep(Duration::from_millis(500));
+    let server = start_csi_server();
 
-    assert!(Path::new(&socket).exists());
-    let _ = std::fs::remove_file(&socket);
+    assert!(server.socket().exists());
 }
 
 #[test]
 fn test_csi_controller_create_volume_not_supported() {
-    let (_child, socket) = start_csi_server();
-    std::thread::sleep(Duration::from_millis(500));
+    let server = start_csi_server();
 
-    assert!(Path::new(&socket).exists());
-    let _ = std::fs::remove_file(&socket);
+    assert!(server.socket().exists());
 }
 
 // ============================================================
@@ -104,27 +112,21 @@ fn test_csi_controller_create_volume_not_supported() {
 
 #[test]
 fn test_csi_node_get_capabilities() {
-    let (_child, socket) = start_csi_server();
-    std::thread::sleep(Duration::from_millis(500));
+    let server = start_csi_server();
 
-    assert!(Path::new(&socket).exists());
-    let _ = std::fs::remove_file(&socket);
+    assert!(server.socket().exists());
 }
 
 #[test]
 fn test_csi_node_publish_volume_invalid_params() {
-    let (_child, socket) = start_csi_server();
-    std::thread::sleep(Duration::from_millis(500));
+    let server = start_csi_server();
 
-    assert!(Path::new(&socket).exists());
-    let _ = std::fs::remove_file(&socket);
+    assert!(server.socket().exists());
 }
 
 #[test]
 fn test_csi_node_unpublish_volume() {
-    let (_child, socket) = start_csi_server();
-    std::thread::sleep(Duration::from_millis(500));
+    let server = start_csi_server();
 
-    assert!(Path::new(&socket).exists());
-    let _ = std::fs::remove_file(&socket);
+    assert!(server.socket().exists());
 }

@@ -144,6 +144,138 @@ jobs:
         if: matrix.task == 'test'
         run: cargo test --package mntrs --test issue_670_off_mode
 
+      # Issue #737: `cargo test --workspace --lib` selects *library*
+      # targets only — every `tests/` integration target in this repo
+      # was dead in CI. The list below is every `tests/` target that
+      # is hermetic on Linux: no FUSE mount, no MinIO, no HDFS.
+      #
+      # Deliberately NOT in this list:
+      #   * `hdfs_integration_test` — needs the `hdfs-jni` feature
+      #     and a live HDFS; the `hdfs-jni` matrix task covers it.
+      #   * `platform_linux_fuse_integration_test` — real FUSE
+      #     mounts; the `bench (fuse-integration, …)` job in
+      #     bench.yml runs it on every PR.
+      #   * `platform_windows_winfsp_*` — Windows-only; ci-windows.yml
+      #     runs those.
+      #   * `issue_583_write_ab` — a timing guard; it needs a release
+      #     build to be meaningful. It runs in the release step below.
+      #   * `write_wait_microbench` — still red, and *not* fixable by
+      #     serializing it: with `--test-threads=1` it still fails
+      #     `write_wait_long_defers_upload` about one run in four
+      #     (measured 1 failure in 4 serial release runs). The root
+      #     cause is the process-static `writeback::PENDING_COUNT`
+      #     that a previous test's writeback worker keeps touching
+      #     after its own test ended — the per-FS counter fix is
+      #     tracked in #680. Until that lands, running the target
+      #     here would make CI red at random.
+      #
+      # `issue_670_off_mode` is in this list too; it also has its own
+      # step above (added for #670), so it runs twice. That is cheap
+      # (~2 s) and keeps the list self-contained.
+      #
+      # The two binary-spawning CSI targets (`csi_full_integration_test`,
+      # `csi_integration_test`) start the `mntrs-csi` server as a
+      # subprocess, so that binary has to exist before they run. The
+      # build job ships it in the `target-debug` artifact, but this
+      # rebuilds it: the artifact's copy is only as fresh as the tar,
+      # and cargo's output layout for a bin target differs between
+      # cargo versions (uplifted `target/debug/mntrs-csi` vs
+      # `target/debug/build/mntrs-csi/<hash>/out/mntrs-csi-<hash>`).
+      # Rebuilding here means the binary is present in whatever layout
+      # *this* cargo uses.
+      - name: Build mntrs-csi (for the CSI integration targets)
+        if: matrix.task == 'test'
+        run: cargo build --package mntrs-csi
+
+      # One `cargo test` invocation **per target**, each with its own
+      # `timeout` budget.
+      #
+      # Why not one `cargo test --no-fail-fast --test a --test b …`:
+      # that runs the targets sequentially inside a single cargo
+      # process, so a target that *hangs* wedges the whole step — the
+      # job then sits there until GitHub's 6-hour limit with no signal
+      # at all about which target hung. That is exactly what happened
+      # to this step on 2026-12-22: the job sat on
+      # "Test (integration targets)" for 80+ minutes and the only
+      # thing CI could say about it was the name of the step.
+      #
+      # Per-target invocations with a bounded budget turn that into a
+      # named failure ("target X exceeded 300s") after at most 300 s,
+      # and the `::group::` markers say which target was running when
+      # the job did wedge.
+      #
+      # The loop keeps going after a failure so one red target does
+      # not hide the state of the other 23 — that was `--no-fail-fast`'s
+      # intent, and this keeps it.
+      - name: Test (integration targets)
+        if: matrix.task == 'test'
+        run: |
+          targets=(
+            batch_delete_contract
+            bug_regression_test
+            cache_test
+            cli_defaults_test
+            cli_negation_test
+            core_fs_unit_test
+            csi_full_integration_test
+            csi_integration_test
+            csi_mount_internal_test
+            fuse_ops_test
+            issue_670_off_mode
+            max_read_ahead_test
+            microbench
+            mount_internal_test
+            o_append_fuse_notifier_test
+            platform_test
+            refresh_interval_test
+            symlinks_index_test
+            vfs_test
+            write_hang_repro
+            writeback_integration_test
+            xattr_macfuse_cap_test
+            xattr_metadata_test
+            xattr_set_test
+          )
+          # Generous: the slowest target locally is
+          # `writeback_integration_test` at ~20 s (debug). 300 s is
+          # 15× that, so the budget only ever fires on a real hang.
+          budget=300
+          failed=""
+          for t in "${targets[@]}"; do
+            echo "::group::integration target: $t"
+            # `|| rc=$?` — GitHub runs `run:` blocks under `bash -e`,
+            # and a bare failing command would abort the whole script
+            # before the bookkeeping below could run.
+            rc=0
+            timeout "$budget" cargo test --package mntrs --test "$t" || rc=$?
+            echo "::endgroup::"
+            if [ "$rc" -ne 0 ]; then
+              if [ "$rc" -eq 124 ]; then
+                echo "::error title=integration target hung::$t exceeded ${budget}s"
+              else
+                echo "::error title=integration target failed::$t (exit $rc)"
+              fi
+              failed="$failed $t"
+            fi
+          done
+          if [ -n "$failed" ]; then
+            echo "failed targets:$failed"
+            exit 1
+          fi
+
+      # Issue #583: `off_vs_writes_throughput` is a *timing* guard
+      # (off-mode must be ≥2× faster than writes-mode), and the ratio
+      # it measures collapses in a debug build: the debug overhead of
+      # the in-memory path dominates, so the measured ratio lands at
+      # ~1.9× against a 2.0× floor and the test fails intermittently.
+      # The test's own doc says to run it with `--release`, where the
+      # ratio is a stable ~5.9× (measured 5.84× / 5.90× / 5.99× on
+      # three consecutive runs). The build job ships the release test
+      # binaries, so this reuses them.
+      - name: Test (issue #583 off-vs-writes A/B)
+        if: matrix.task == 'test'
+        run: cargo test --release --package mntrs --test issue_583_write_ab
+
       # Issue #18 follow-up: the memory backend has no server-side
       # rename, so `rename` falls back to read+write+delete and
       # raced the writeback worker — the rename deleted the source
