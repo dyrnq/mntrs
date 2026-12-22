@@ -1114,7 +1114,8 @@ impl node_server::Node for NodeService {
         // "Error: Internal statvfs..." with no
         // daemon-side breadcrumb to chase. Warn-level
         // so flapping ENOENT (e.g. mid-unmount) shows
-        // up at default RUST_LOG=info.
+        // up without the operator having to set RUST_LOG
+        // (see the default filter in main()).
         let stat = rustix::fs::statvfs(target_path.as_str()).map_err(|e| {
             tracing::warn!(
                 target = %target_path,
@@ -1419,9 +1420,37 @@ struct Cli {
     socket_dir: Option<String>,
 }
 
+/// Default log filter spec for the CSI driver.
+///
+/// The driver's own events are lifecycle-level (create / stage / publish /
+/// unpublish), so they are worth seeing without configuration. The `mntrs`
+/// library's warnings fire per I/O operation and would flood the pod log,
+/// so they stay at ERROR. RUST_LOG overrides this entirely.
+const DEFAULT_LOG_FILTER: &str = "mntrs_csi=info,error";
+
+/// Build the driver's log filter.
+///
+/// `tracing_subscriber::fmt::init()` uses `EnvFilter::from_default_env()`,
+/// whose default is `LevelFilter::ERROR` — so every `tracing::warn!` in
+/// this binary was invisible unless RUST_LOG was set, and nothing in the
+/// shipped manifests sets it. The default was therefore *less* strict than
+/// the code it governed: the warnings exist, they just never print.
+///
+/// This matters for issue #741 (a dropped provisioning parameter has to be
+/// loud) and issue #747 (a mount that silently did nothing has to be
+/// visible).
+fn log_filter() -> tracing_subscriber::EnvFilter {
+    match std::env::var("RUST_LOG") {
+        Ok(v) if !v.trim().is_empty() => tracing_subscriber::EnvFilter::builder().parse_lossy(v),
+        _ => tracing_subscriber::EnvFilter::builder().parse_lossy(DEFAULT_LOG_FILTER),
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
+    tracing_subscriber::fmt()
+        .with_env_filter(log_filter())
+        .init();
     let cli = Cli::parse();
     let node_id = cli.node_id;
 
@@ -1878,6 +1907,77 @@ s3fs /a/pvc-3/s3mount fuse s3fs rw 0 0
         assert_eq!(
             resolve_socket_path("/run/csi/foo.sock", None),
             "/run/csi/foo.sock"
+        );
+    }
+
+    // ============================================================
+    // Log visibility (issue #741 / #747)
+    //
+    // `fmt::init()` defaults to LevelFilter::ERROR, so every
+    // warn!/info! in this binary was invisible unless RUST_LOG was
+    // set — and nothing in the shipped manifests sets it. The
+    // warnings that make a dropped parameter or a silent no-op
+    // mount visible existed but never printed. These tests pin the
+    // default filter that fixes that.
+    // ============================================================
+
+    /// Counts the events that reach the subscriber.
+    struct EventCounter(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventCounter {
+        fn on_event(
+            &self,
+            _event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Record how many events the default filter lets through.
+    fn record<F: FnOnce()>(emit: F) -> usize {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry()
+            .with(EventCounter(count.clone()))
+            .with(super::log_filter());
+        tracing::subscriber::with_default(subscriber, emit);
+        count.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn default_filter_keeps_the_driver_own_events_visible() {
+        // The driver's own target must not be filtered out at ERROR:
+        // the dropped-parameter warning in #741 and the "stage already
+        // mounted" line in #747 are the operator's only breadcrumb.
+        let driver_info = record(|| {
+            tracing::event!(target: "mntrs_csi", tracing::Level::INFO, "probe");
+        });
+        let driver_warn = record(|| {
+            tracing::event!(target: "mntrs_csi", tracing::Level::WARN, "probe");
+        });
+        assert_eq!(driver_info, 1, "the driver's own INFO events must survive");
+        assert_eq!(driver_warn, 1, "the driver's own WARN events must survive");
+    }
+
+    #[test]
+    fn default_filter_keeps_the_library_at_error() {
+        // The `mntrs` library warns per I/O operation; letting those
+        // through by default would flood the pod log. Errors are never
+        // filtered out.
+        let lib_info = record(|| {
+            tracing::event!(target: "mntrs::cmd::mount", tracing::Level::INFO, "probe");
+        });
+        let lib_error = record(|| {
+            tracing::event!(target: "mntrs::cmd::mount", tracing::Level::ERROR, "probe");
+        });
+        assert_eq!(lib_info, 0, "library INFO events must stay filtered out");
+        assert_eq!(
+            lib_error, 1,
+            "library ERROR events must never be filtered out"
         );
     }
 }
