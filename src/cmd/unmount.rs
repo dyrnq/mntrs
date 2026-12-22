@@ -452,8 +452,13 @@ fn fuse_unmount(mountpoint: &str) -> Result<()> {
 /// `cfg(windows)` only — only meaningful when the Win32 branch exists.
 /// Test coverage stays on Windows where the fix itself matters; the helper
 /// is too small to need a cross-platform test matrix.
+///
+/// Issue #752: `pub(crate)` because `cmd::mount::is_mount_point(windows)`
+/// uses the same shape test — only a DOS *drive letter* can be a WinFSP
+/// mount point, and the query it uses (`QueryDosDeviceW`) only knows
+/// about drive letters.
 #[cfg(windows)]
-fn is_drive_letter(s: &str) -> bool {
+pub(crate) fn is_drive_letter(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.len() < 2 || bytes.len() > 3 {
         return false;

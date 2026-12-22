@@ -431,6 +431,20 @@ extern "C" fn cleanup() {
 /// `IS_MOUNT_POINT_REPOLL_ATTEMPTS` times with `IS_MOUNT_POINT_REPOLL_DELAY_MS`
 /// between attempts so the second mount's idempotency check fires
 /// instead of racing past it into `host.mount()` collision.
+///
+/// Issue #752: `QueryDosDeviceW` only understands MS-DOS *device
+/// names* ("V:"). Handed anything else — a directory path, a temp
+/// dir, the empty string — it fails with `ERROR_INVALID_PARAMETER`
+/// (87), not `ERROR_FILE_NOT_FOUND` (2). The old code treated every
+/// unexpected error as "assume it is mounted", so `is_mount_point()`
+/// answered `true` for *every* non-drive-letter path on Windows:
+/// `mntrs mount s3://bucket C:\some\dir` printed "already mounted,
+/// skipping" and silently mounted nothing while reporting success,
+/// and `mount_internal` short-circuited with `Ok(())` before it ever
+/// looked at the storage URL. The shape of the input is now checked
+/// first (only a drive letter can be a WinFSP mount point) and the
+/// `ERROR_INVALID_PARAMETER` answer is treated as "not a mount point"
+/// rather than "fail safe".
 #[cfg(windows)]
 pub fn is_mount_point(path: &str) -> bool {
     use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
@@ -438,7 +452,25 @@ pub fn is_mount_point(path: &str) -> bool {
     // QueryDosDeviceW takes a drive letter WITHOUT the trailing
     // backslash ("V:", not "V:\\"). Pass through whatever the caller
     // gave us after stripping a single trailing slash if present.
-    let trimmed = path.strip_suffix('\\').unwrap_or(path);
+    // A forward slash is accepted too — "V:/" is a spelling users
+    // type, and the device name it denotes is "V:".
+    let trimmed = path
+        .strip_suffix('\\')
+        .or_else(|| path.strip_suffix('/'))
+        .unwrap_or(path);
+
+    // Issue #752: only a DOS drive letter can be a WinFSP mount
+    // point, and `QueryDosDeviceW` cannot even name a non-device
+    // name — it answers with ERROR_INVALID_PARAMETER. Deciding here
+    // means the answer does not depend on how the Win32 call
+    // happens to fail, and it saves a syscall per call.
+    if !crate::cmd::unmount::is_drive_letter(trimmed) {
+        tracing::debug!(
+            path,
+            "is_mount_point(windows): not a DOS drive letter; not a mount point"
+        );
+        return false;
+    }
 
     // 1024-char buffer covers any plausible device target path
     // (WinFSP uses "\Device\WinFsp.{GUID}\X:" — ~80 chars; SMB
@@ -458,6 +490,22 @@ pub fn is_mount_point(path: &str) -> bool {
         }
 
         let err = std::io::Error::last_os_error();
+        // Issue #752: ERROR_INVALID_PARAMETER (87) means the name
+        // we handed the API is not a valid MS-DOS device name at
+        // all — a malformed drive letter, not "the drive letter is
+        // still being assigned". That is a definite "not a mount
+        // point". Pre-fix this fell into the "unexpected error →
+        // treat as mounted" branch below, which is how a plain
+        // directory path came to be reported as mounted.
+        if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER) {
+            tracing::debug!(
+                path,
+                attempt,
+                error = %err,
+                "is_mount_point(windows): QueryDosDeviceW says the name is not a device name; not a mount point"
+            );
+            return false;
+        }
         // Distinguish "drive letter not assigned yet" (err=2
         // ERROR_FILE_NOT_FOUND — the kernel-side table hasn't been
         // updated cross-process yet) from "drive letter is permanently
@@ -468,7 +516,7 @@ pub fn is_mount_point(path: &str) -> bool {
         // kernel-side state is propagating) or it has not yet been
         // attempted by anyone; both cases resolve to "wait and retry"
         // on err=2 and "fail safe, treat as mounted" otherwise.
-        if err.raw_os_error() != Some(2) {
+        if err.raw_os_error() != Some(ERROR_FILE_NOT_FOUND) {
             tracing::debug!(
                 path,
                 attempt,
@@ -514,6 +562,19 @@ pub fn is_mount_point(path: &str) -> bool {
 const IS_MOUNT_POINT_REPOLL_ATTEMPTS: u32 = 5;
 #[cfg(windows)]
 const IS_MOUNT_POINT_REPOLL_DELAY_MS: u64 = 100;
+
+/// Win32 `ERROR_FILE_NOT_FOUND` (2): the DOS device table has no
+/// entry for this drive letter — it is unmapped, or the mapping is
+/// still propagating across processes (Issue #328).
+#[cfg(windows)]
+const ERROR_FILE_NOT_FOUND: i32 = 2;
+
+/// Win32 `ERROR_INVALID_PARAMETER` (87): the name handed to
+/// `QueryDosDeviceW` is not a valid MS-DOS device name at all.
+/// Issue #752: this is "not a mount point", not "fail safe and
+/// assume the worst".
+#[cfg(windows)]
+const ERROR_INVALID_PARAMETER: i32 = 87;
 
 ///
 /// Check if a path is already a mount point on macOS.
@@ -574,6 +635,42 @@ pub fn is_mount_point(path: &str) -> bool {
     false
 }
 
+/// Validate a mount request before anything is mounted.
+///
+/// Issue #752: the checks that decide "this request is impossible"
+/// must run before the idempotency short-circuit in `mount_internal`
+/// (and before the cache directory is created), because the
+/// short-circuit's answer depends on the *platform*: on Windows
+/// `is_mount_point()` used to answer `true` for every non-drive-
+/// letter path, which turned a bad request into a silent success.
+///
+/// What is checked:
+/// * the mountpoint is not empty / whitespace-only — there is
+///   nothing to mount onto, and an empty path is a programming
+///   error in the caller (the CSI driver included);
+/// * the storage URL parses;
+/// * the storage URL names a backend this build supports.
+///
+/// The scheme check goes through `backend_for`, the same function
+/// `build_operator` dispatches on, so the list of supported schemes
+/// cannot drift away from the list of implemented builders.
+fn validate_mount_request(storage_url: &str, mountpoint: &str) -> anyhow::Result<()> {
+    if mountpoint.trim().is_empty() {
+        return Err(anyhow!(
+            "mountpoint must not be empty (storage URL '{}')",
+            crate::util::redact_storage_url(storage_url)
+        ));
+    }
+    let url = url::Url::parse(storage_url).map_err(|e| {
+        anyhow!(
+            "invalid storage URL '{}': {e}",
+            crate::util::redact_storage_url(storage_url)
+        )
+    })?;
+    backend_for(url.scheme())?;
+    Ok(())
+}
+
 /// Simplified mount entry point for CSI plugin.
 /// Returns Ok(()) if already mounted (idempotent).
 pub fn mount_internal(
@@ -582,6 +679,21 @@ pub fn mount_internal(
     opts: &std::collections::HashMap<String, String>,
     read_only: bool,
 ) -> anyhow::Result<()> {
+    // Issue #752: validate the request *before* anything else —
+    // before the idempotency short-circuit below, before the cache
+    // directory is created, before the FUSE session is touched.
+    //
+    // Pre-fix, `is_mount_point()` came first. On Windows that call
+    // answered `true` for every path that is not a drive letter
+    // (see the `is_mount_point(windows)` doc comment), so a request
+    // with an unsupported scheme — or with an empty mountpoint —
+    // came back as `Ok(())` ("already mounted, skipping") without
+    // the storage URL ever being parsed. Argument validation must
+    // not depend on the platform, and it must not depend on what
+    // happens to be mounted at the target path: a request we
+    // cannot honour has to fail, not pretend to be a no-op.
+    validate_mount_request(storage_url, mountpoint)?;
+
     // Issue #410: at the start of every macOS mount, surface the
     // macFUSE kext state so a user running `mntrs mount` against
     // an under-configured system gets a hint instead of an opaque
@@ -2234,8 +2346,15 @@ pub fn mount(
         // keep-alive loop below would hang without anyone able to
         // talk to V:. Fail loudly so the operator sees a clean
         // error instead of a silent hang.
+        //
+        // Issue #752: the check is a *drive letter* check.
+        // `is_mount_point(windows)` probes the DOS device table,
+        // which only knows about drive letters — a WinFSP mount to
+        // a directory ("C:\mnt\s3") is not a DOS device, so the
+        // probe answers "not mounted" for it and this cross-check
+        // would fail a mount that actually came up.
         #[cfg(windows)]
-        if !is_mount_point(mountpoint) {
+        if crate::cmd::unmount::is_drive_letter(mountpoint) && !is_mount_point(mountpoint) {
             return Err(anyhow!(
                 "host.mount({mountpoint}) returned Ok but the drive letter is \
                  not visible to QueryDosDeviceW; the WinFSP kernel-side \
@@ -2716,6 +2835,78 @@ fn apply_operator_with_client(
     })
 }
 
+/// The backend a storage URL names.
+///
+/// Issue #752: this enum is the single source of truth for "which
+/// schemes does mntrs support". `backend_for` maps a URL scheme to
+/// one of the variants, and `build_operator` dispatches on the
+/// variant — so the scheme list cannot drift away from the list of
+/// implemented builders (a new backend that is not wired into the
+/// dispatch is a compile error, not a runtime surprise).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    S3,
+    Gcs,
+    Azblob,
+    Hdfs,
+    WebHdfs,
+    Oss,
+    Cos,
+    Obs,
+    B2,
+    VercelBlob,
+    Fs,
+    Memory,
+    WebDav,
+    AliyunDrive,
+    #[cfg(feature = "hdfs-jni")]
+    HdfsJni,
+    #[cfg(feature = "sftp")]
+    Sftp,
+}
+
+/// Map a URL scheme to the backend that serves it.
+///
+/// The error text is the one `build_operator` has always produced
+/// for an unknown scheme, so the CLI output and the CSI driver's
+/// error strings are unchanged.
+///
+/// Issue #752: `mount_internal` calls this to validate a request
+/// *before* the idempotency short-circuit, so a caller learns that
+/// its scheme is unsupported instead of getting a bogus "already
+/// mounted, skipping" success.
+fn backend_for(scheme: &str) -> Result<Backend> {
+    match scheme {
+        "s3" => Ok(Backend::S3),
+        "gs" | "gcs" => Ok(Backend::Gcs),
+        "azblob" => Ok(Backend::Azblob),
+        "hdfs" | "hdfs-native" => Ok(Backend::Hdfs),
+        #[cfg(feature = "hdfs-jni")]
+        "hdfs-jni" => Ok(Backend::HdfsJni),
+        "webhdfs" => Ok(Backend::WebHdfs),
+        "oss" => Ok(Backend::Oss),
+        "cos" => Ok(Backend::Cos),
+        "obs" => Ok(Backend::Obs),
+        "b2" => Ok(Backend::B2),
+        "vercel" | "vercel-blob" => Ok(Backend::VercelBlob),
+        "fs" | "file" => Ok(Backend::Fs),
+        "memory" | "mem" => Ok(Backend::Memory),
+        "webdav" | "dav" => Ok(Backend::WebDav),
+        "aliyun" | "aliyun-drive" => Ok(Backend::AliyunDrive),
+        #[cfg(feature = "sftp")]
+        "sftp" => Ok(Backend::Sftp),
+        #[cfg(not(feature = "sftp"))]
+        "sftp" => Err(anyhow!(
+            "sftp support requires building with `--features sftp` (opendal 0.60's SFTP \
+             backend is a pure-Rust russh client; we keep it opt-in so default builds \
+             don't pull the SSH dep subtree)"
+        )),
+        s => Err(anyhow!(
+            "unsupported scheme '{s}'; try s3://, gs://, azblob://, hdfs://, webhdfs://, oss://, cos://, obs://, b2://, webdav://, sftp://"
+        )),
+    }
+}
+
 async fn build_operator(
     storage_url: &str,
     opts: &HashMap<String, String>,
@@ -2726,34 +2917,25 @@ async fn build_operator(
             crate::util::redact_storage_url(storage_url)
         )
     })?;
-    match url.scheme() {
-        #[cfg(not(feature = "sftp"))]
-        "sftp" => Err(anyhow!(
-            "sftp support requires building with `--features sftp` (opendal 0.60's SFTP \
-             backend is a pure-Rust russh client; we keep it opt-in so default builds \
-             don't pull the SSH dep subtree)"
-        )),
-        "s3" => build_s3(&url, opts).await,
-        "gs" | "gcs" => build_gcs(&url, opts).await,
-        "azblob" => build_azblob(&url, opts).await,
-        "hdfs" | "hdfs-native" => build_hdfs_native(&url, opts).await,
+    match backend_for(url.scheme())? {
+        Backend::S3 => build_s3(&url, opts).await,
+        Backend::Gcs => build_gcs(&url, opts).await,
+        Backend::Azblob => build_azblob(&url, opts).await,
+        Backend::Hdfs => build_hdfs_native(&url, opts).await,
         #[cfg(feature = "hdfs-jni")]
-        "hdfs-jni" => build_hdfs_jni(&url, opts).await,
-        "webhdfs" => build_webhdfs(&url, opts).await,
-        "oss" => build_oss(&url, opts).await,
-        "cos" => build_cos(&url, opts).await,
-        "obs" => build_obs(&url, opts).await,
-        "b2" => build_b2(&url, opts).await,
-        "vercel" | "vercel-blob" => build_vercel_blob(&url, opts).await,
-        "fs" | "file" => build_fs(&url, opts).await,
-        "memory" | "mem" => build_memory(&url, opts).await,
-        "webdav" | "dav" => build_webdav(&url, opts).await,
+        Backend::HdfsJni => build_hdfs_jni(&url, opts).await,
+        Backend::WebHdfs => build_webhdfs(&url, opts).await,
+        Backend::Oss => build_oss(&url, opts).await,
+        Backend::Cos => build_cos(&url, opts).await,
+        Backend::Obs => build_obs(&url, opts).await,
+        Backend::B2 => build_b2(&url, opts).await,
+        Backend::VercelBlob => build_vercel_blob(&url, opts).await,
+        Backend::Fs => build_fs(&url, opts).await,
+        Backend::Memory => build_memory(&url, opts).await,
+        Backend::WebDav => build_webdav(&url, opts).await,
+        Backend::AliyunDrive => build_aliyun_drive(&url, opts).await,
         #[cfg(feature = "sftp")]
-        "sftp" => build_sftp(&url, opts).await,
-        "aliyun" | "aliyun-drive" => build_aliyun_drive(&url, opts).await,
-        s => Err(anyhow!(
-            "unsupported scheme '{s}'; try s3://, gs://, azblob://, hdfs://, webhdfs://, oss://, cos://, obs://, b2://, webdav://, sftp://"
-        )),
+        Backend::Sftp => build_sftp(&url, opts).await,
     }
 }
 
@@ -4177,5 +4359,147 @@ mod existing_mount_tests {
             classify_existing_mount(mnt.to_str().unwrap(), "s3://bucket-a"),
             ExistingMount::Unregistered
         );
+    }
+}
+
+/// Issue #752: the request validation that runs *before* the
+/// idempotency short-circuit.
+///
+/// The contract these tests pin down:
+///
+/// * a request that cannot be honoured fails — it never comes back
+///   as `Ok(())` ("already mounted, skipping");
+/// * the failure does not depend on the platform, so the same
+///   request fails the same way on Linux, macOS and Windows;
+/// * the scheme list is the one the builders implement — `backend_for`
+///   and `build_operator` share it, so they cannot drift apart.
+#[cfg(test)]
+mod mount_request_validation_tests {
+    use super::{backend_for, validate_mount_request};
+
+    /// An empty mountpoint has nothing to mount onto.
+    #[test]
+    fn empty_mountpoint_is_rejected() {
+        let err = validate_mount_request("s3://bucket", "").unwrap_err();
+        assert!(
+            err.to_string().contains("mountpoint must not be empty"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// A whitespace-only mountpoint is the same mistake wearing a
+    /// different hat — and on Windows it was exactly the input that
+    /// used to be reported as "already mounted".
+    #[test]
+    fn whitespace_mountpoint_is_rejected() {
+        let err = validate_mount_request("s3://bucket", "   \t ").unwrap_err();
+        assert!(
+            err.to_string().contains("mountpoint must not be empty"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// An unknown scheme is rejected, and the message says so.
+    #[test]
+    fn unknown_scheme_is_rejected() {
+        let err = validate_mount_request("invalid-scheme://bucket", "/tmp/x").unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported scheme"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// A URL that does not parse is rejected before anything else
+    /// looks at it.
+    #[test]
+    fn unparseable_storage_url_is_rejected() {
+        let err = validate_mount_request("not a url", "/tmp/x").unwrap_err();
+        assert!(
+            err.to_string().contains("invalid storage URL"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Every scheme the product claims to support passes the
+    /// validation. This is the list `build_operator` dispatches on,
+    /// so a scheme that is wired up but missing here would turn every
+    /// mount of that backend into an error.
+    #[test]
+    fn every_supported_scheme_passes_validation() {
+        for scheme in [
+            "s3",
+            "gs",
+            "gcs",
+            "azblob",
+            "hdfs",
+            "hdfs-native",
+            "webhdfs",
+            "oss",
+            "cos",
+            "obs",
+            "b2",
+            "vercel",
+            "vercel-blob",
+            "fs",
+            "file",
+            "memory",
+            "mem",
+            "webdav",
+            "dav",
+            "aliyun",
+            "aliyun-drive",
+        ] {
+            let url = format!("{scheme}://bucket");
+            validate_mount_request(&url, "/tmp/mntrs-mount-point").unwrap_or_else(|e| {
+                panic!("{scheme}:// is wired up but rejected by the validation: {e}");
+            });
+        }
+    }
+
+    /// The two feature-gated backends are only accepted when the
+    /// build actually has them. Without the feature, `sftp://` must
+    /// fail with the "build with --features sftp" hint rather than
+    /// with a generic "unsupported scheme".
+    #[test]
+    #[cfg(not(feature = "sftp"))]
+    fn sftp_without_the_feature_says_so() {
+        let err = validate_mount_request("sftp://host/path", "/tmp/x").unwrap_err();
+        assert!(
+            err.to_string().contains("--features sftp"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Same contract for the hdfs-jni backend.
+    #[test]
+    #[cfg(not(feature = "hdfs-jni"))]
+    fn hdfs_jni_without_the_feature_is_an_unsupported_scheme() {
+        let err = validate_mount_request("hdfs-jni://host/path", "/tmp/x").unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported scheme"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// The scheme → backend mapping is total for the schemes we
+    /// support, and the two spellings of the same backend map to the
+    /// same variant.
+    #[test]
+    fn scheme_aliases_map_to_the_same_backend() {
+        use super::Backend;
+        assert_eq!(backend_for("gs").unwrap(), Backend::Gcs);
+        assert_eq!(backend_for("gcs").unwrap(), Backend::Gcs);
+        assert_eq!(backend_for("fs").unwrap(), Backend::Fs);
+        assert_eq!(backend_for("file").unwrap(), Backend::Fs);
+        assert_eq!(backend_for("memory").unwrap(), Backend::Memory);
+        assert_eq!(backend_for("mem").unwrap(), Backend::Memory);
+        assert_eq!(backend_for("webdav").unwrap(), Backend::WebDav);
+        assert_eq!(backend_for("dav").unwrap(), Backend::WebDav);
+        assert_eq!(backend_for("hdfs").unwrap(), Backend::Hdfs);
+        assert_eq!(backend_for("hdfs-native").unwrap(), Backend::Hdfs);
+        assert_eq!(backend_for("aliyun").unwrap(), Backend::AliyunDrive);
+        assert_eq!(backend_for("aliyun-drive").unwrap(), Backend::AliyunDrive);
+        assert_eq!(backend_for("vercel").unwrap(), Backend::VercelBlob);
+        assert_eq!(backend_for("vercel-blob").unwrap(), Backend::VercelBlob);
     }
 }

@@ -1,4 +1,9 @@
 /target
+# Alternate target dirs used for side-by-side builds (e.g. a
+# pre-1.8 verification build). They are build output, not source —
+# without this rule a stray `git add -A` commits gigabytes of
+# object files.
+target-*/
 *.bak.*
 .bak.*
 graphify-out/
