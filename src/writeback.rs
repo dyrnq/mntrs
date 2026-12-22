@@ -115,6 +115,81 @@ pub struct WritebackTask {
     /// Forwarded from `MntrsFs::buffer_size` at spawn time so
     /// every upload from this mount honors the same `--buffer-size`.
     pub buffer_size: u64,
+    /// Issue #18 follow-up: the identity of the writeback *slot*
+    /// this task occupies in the `writeback_pending` map.
+    ///
+    /// The pending map is `path -> token`: the token identifies
+    /// the task that currently owns the path. A delete or a
+    /// rename-away **removes** the entry, which invalidates
+    /// every task queued for that path. The worker compares the
+    /// token it captured at enqueue time with the map's current
+    /// value before uploading — a mismatch means the path was
+    /// deleted (or replaced) while the task was queued, and
+    /// uploading would resurrect a file the user already
+    /// removed.
+    ///
+    /// Without this, the memory backend's rename fallback
+    /// (read+write+delete, because `memory://` has no
+    /// server-side rename) raced the writeback worker: the
+    /// rename deleted the source, then the queued upload put it
+    /// back — the CI `memory-stress-loop` job saw
+    /// `::error::rename src still exists` in ~6% of iterations.
+    pub token: u64,
+}
+
+/// Global monotonic counter for writeback tokens.
+///
+/// The value is never reused, so a token that was invalidated by
+/// a delete can never be re-issued to a later task for the same
+/// path (which would make a stale task look current again).
+static WRITEBACK_TOKEN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Hand out a fresh writeback token.
+///
+/// Called by the enqueue sites when they claim a path in the
+/// `writeback_pending` map.
+pub fn next_writeback_token() -> u64 {
+    WRITEBACK_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Drop the pending entry for `path` — but only if it is still
+/// owned by `token`.
+///
+/// A newer task may have claimed the path in the meantime (the
+/// delete → write → rename sequence); removing its entry would
+/// let a third task race in and defeat the issue #38 dedup.
+pub fn drop_pending_token(pending: &dashmap::DashMap<String, u64>, path: &str, token: u64) {
+    // `remove_if` evaluates the predicate while holding the
+    // shard lock, so the check-and-remove is atomic: a
+    // concurrent claim of the same path can't slip in between.
+    pending.remove_if(path, |_, current| *current == token);
+}
+
+/// Is the task that owns `token` still the current owner of
+/// `path`?
+///
+/// `false` means the path was deleted (or renamed away) after
+/// the task was queued: uploading now would resurrect it.
+pub fn pending_token_is_current(
+    pending: &dashmap::DashMap<String, u64>,
+    path: &str,
+    token: u64,
+) -> bool {
+    pending
+        .get(path)
+        .is_some_and(|entry| *entry.value() == token)
+}
+
+/// May this task still upload?
+///
+/// Token `0` is the crash-recovery path
+/// ([`recover_dirty_sidecars`]): it never claimed a slot in
+/// the pending map, so there is nothing to compare against.
+/// Those tasks are protected by the cache-file check instead —
+/// the unlink removes the cache file, so the worker's read
+/// fails and the task is dropped.
+pub fn task_is_current(pending: &dashmap::DashMap<String, u64>, path: &str, token: u64) -> bool {
+    token == 0 || pending_token_is_current(pending, path, token)
 }
 
 /// The shared sender used by FUSE threads to enqueue writeback work.
@@ -322,6 +397,12 @@ pub fn recover_dirty_sidecars(
                     retry_cycle: 0,                   // fresh enqueue
                     per_task_delay: write_back_delay, // #202: recovery never immediate
                     buffer_size,
+                    // Issue #18 follow-up: token 0 = "no
+                    // pending-map claim" (the recovery scan
+                    // runs before any FUSE traffic). The
+                    // cache-file check covers the delete race
+                    // for these tasks.
+                    token: 0,
                 }) {
                     stats.send_failed += 1;
                     tracing::warn!(
@@ -366,16 +447,20 @@ pub fn spawn(
     inodes: Inodes,
     disk_cache_index: DiskCacheIndex,
     cache_dir: std::path::PathBuf,
-    // Issue #38: set of paths that currently have a
-    // writeback task in flight. The worker removes
-    // the path on completion (success or final
-    // retry-exhaustion) so the next flush/release
-    // with new content enqueues a fresh task. The
-    // flush/release enqueue sites insert into the
-    // set first; if the insert returns false, the
-    // task is already in flight and the enqueue is
-    // skipped.
-    writeback_pending: Arc<dashmap::DashSet<String>>,
+    // Issue #38: map of paths that currently have a
+    // writeback task in flight → the token of the task
+    // that owns the path. The worker removes the path
+    // on completion (success or final retry-exhaustion)
+    // so the next flush/release with new content enqueues
+    // a fresh task. The flush/release enqueue sites claim
+    // the path first; if the claim fails, the task is
+    // already in flight and the enqueue is skipped.
+    //
+    // Issue #18 follow-up: the token also lets the worker
+    // detect that a queued task was invalidated by a
+    // delete / rename-away (which removes the entry) and
+    // drop it instead of resurrecting the file.
+    writeback_pending: Arc<dashmap::DashMap<String, u64>>,
     delay: Duration,
     // io::sync migration (2026-08-28): the worker
     // runs on the dedicated io::sync multi_thread
@@ -418,7 +503,7 @@ pub(crate) fn spawn_with_off_mode_buffers(
     inodes: Inodes,
     disk_cache_index: DiskCacheIndex,
     cache_dir: std::path::PathBuf,
-    writeback_pending: Arc<dashmap::DashSet<String>>,
+    writeback_pending: Arc<dashmap::DashMap<String, u64>>,
     off_mode_buffers: Arc<dashmap::DashMap<String, crate::OffModeBuffer>>,
     delay: Duration,
     handle: tokio::runtime::Handle,
@@ -548,6 +633,29 @@ pub(crate) fn spawn_with_off_mode_buffers(
                     cycle = task.retry_cycle,
                     "writeback: dequeued for upload"
                 );
+                // Issue #18 follow-up: the path was deleted (or
+                // renamed away) after this task was queued. The
+                // delete removes the pending entry, so the token
+                // this task captured no longer matches — uploading
+                // now would put the file back into the backend
+                // after the user already removed it.
+                //
+                // This is not a theoretical race: the memory
+                // backend's rename fallback is read+write+delete
+                // (no server-side rename), so the rename's backend
+                // delete can land *before* the queued upload of
+                // the same path. The CI `memory-stress-loop` job
+                // saw `::error::rename src still exists` in ~6% of
+                // iterations because of it.
+                if !task_is_current(&writeback_pending, &task.remote_path, task.token) {
+                    PENDING_COUNT.fetch_sub(1, Ordering::Relaxed);
+                    tracing::info!(
+                        path = %task.remote_path,
+                        cycle = task.retry_cycle,
+                        "writeback: path was deleted or renamed away; dropping stale task"
+                    );
+                    continue;
+                }
                 let data: bytes::Bytes = if let Some(payload) = task.in_memory_payload.clone() {
                     // Off-mode inline payload (CacheMode::Off):
                     // the FUSE thread copied the dirty buffer
@@ -607,6 +715,11 @@ pub(crate) fn spawn_with_off_mode_buffers(
                 // the task doesn't carry) so the worker can
                 // branch cheaply on a primitive.
                 let delete_cache_on_success = task.delete_cache_on_success;
+                // Issue #18 follow-up: the token that proves this
+                // task still owns the path. Re-checked before
+                // every upload attempt (a delete / rename-away
+                // invalidates it).
+                let token = task.token;
                 // Upload in a separate task so DelayQueue keeps ticking.
                 static UPLOAD_SEM: std::sync::LazyLock<Semaphore> =
                     std::sync::LazyLock::new(|| Semaphore::new(4));
@@ -659,6 +772,23 @@ pub(crate) fn spawn_with_off_mode_buffers(
                     // both see the same value.
                     let buffer_size = task.buffer_size;
                     for attempt in 0..5 {
+                        // Issue #18 follow-up: re-check ownership
+                        // before every attempt. The delete /
+                        // rename-away may have landed while this
+                        // task was waiting for the upload
+                        // semaphore, or between two retry
+                        // attempts — uploading then would put the
+                        // file back into the backend after the
+                        // user already removed it.
+                        if !task_is_current(&writeback_pending_for_upload, &remote, token) {
+                            PENDING_COUNT.fetch_sub(1, Ordering::Relaxed);
+                            tracing::info!(
+                                path = %remote,
+                                attempt,
+                                "writeback: path was deleted or renamed away; abandoning upload"
+                            );
+                            return;
+                        }
                         // Issue #46: route large files
                         // through opendal's multipart
                         // writer (which auto-handles
@@ -860,6 +990,13 @@ pub(crate) fn spawn_with_off_mode_buffers(
                                             retry_cycle: 0,
                                             per_task_delay: Duration::ZERO,
                                             buffer_size,
+                                            // Issue #18 follow-up: the
+                                            // pending entry still holds
+                                            // this token — the re-upload
+                                            // is the same logical
+                                            // writeback, so it must
+                                            // keep the ownership claim.
+                                            token,
                                         });
                                     }
                                     None => {
@@ -867,7 +1004,18 @@ pub(crate) fn spawn_with_off_mode_buffers(
                                         // buffer (disk modes) or it
                                         // matches what we uploaded.
                                         off_mode_buffers_for_upload.remove(remote.as_str());
-                                        writeback_pending_for_upload.remove(remote.as_str());
+                                        // Issue #18 follow-up: only
+                                        // release the pending slot if
+                                        // this task still owns it. A
+                                        // delete that landed during
+                                        // the upload already removed
+                                        // the entry; a newer write
+                                        // may have claimed it.
+                                        drop_pending_token(
+                                            &writeback_pending_for_upload,
+                                            remote.as_str(),
+                                            token,
+                                        );
                                     }
                                 }
                                 // Issue #55: drop the
@@ -978,7 +1126,7 @@ pub(crate) fn spawn_with_off_mode_buffers(
                         // and no writebacks for new
                         // content would ever
                         // start.)
-                        writeback_pending_for_upload.remove(&remote);
+                        drop_pending_token(&writeback_pending_for_upload, &remote, token);
                         tracing::error!(
                             path = %remote,
                             cycle = cycle,
@@ -1039,6 +1187,13 @@ pub(crate) fn spawn_with_off_mode_buffers(
                         // size — the retry's `.chunk(buffer_size)`
                         // call must match the original task.
                         buffer_size,
+                        // Issue #18 follow-up: forward the
+                        // ownership token — the pending entry
+                        // still holds it, so the retry keeps
+                        // the claim. A delete that lands in
+                        // between removes the entry and the
+                        // retry is dropped as stale.
+                        token,
                     });
                     // PENDING_COUNT stays the same —
                     // the task is still in flight,
@@ -1108,6 +1263,8 @@ mod tests {
             // Issue #595: pin the buffer_size field. 16 MiB
             // matches rclone default.
             buffer_size: 16 * 1024 * 1024,
+            // Issue #18 follow-up: pin the ownership token.
+            token: 7,
         };
         assert_eq!(task.ino, 42);
         assert_eq!(task.remote_path, "/remote/path");
@@ -1128,11 +1285,16 @@ mod tests {
             retry_cycle: task.retry_cycle + 1,
             per_task_delay: REENQUEUE_COOLDOWN,
             buffer_size: task.buffer_size,
+            // Issue #18 follow-up: the retry keeps the
+            // ownership token — the pending slot still holds
+            // it, so the retry is still the same writeback.
+            token: task.token,
         };
         assert_eq!(retried.retry_cycle, 1);
         assert_eq!(retried.per_task_delay, REENQUEUE_COOLDOWN);
         assert!(!retried.delete_cache_on_success);
         assert_eq!(retried.buffer_size, task.buffer_size);
+        assert_eq!(retried.token, task.token);
     }
 
     /// Issue #202: per_task_delay=Duration::MAX opts back
@@ -1225,6 +1387,7 @@ mod tests {
             retry_cycle: 0,
             per_task_delay: Duration::ZERO,
             buffer_size: 0,
+            token: 1,
         };
         assert_eq!(task.buffer_size, 0);
         // A 0 chunk on the one-shot path is opendal's

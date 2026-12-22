@@ -302,5 +302,12 @@ done
 echo
 echo "Result: $PASS pass / $FAIL fail (pass rate: $(( PASS * 100 / (ITERATIONS) ))%)"
 
-# Always 0 so the stress wrapper sees our summary line.
+# Exit non-zero when an iteration failed — the contract this
+# script's header documents. The stress wrapper used to ignore
+# the exit code and re-run a single extra iteration to parse a
+# "Result:" line instead, which detected only ~2% of the
+# failures; it now parses this run's summary directly.
+if [ "$FAIL" -gt 0 ]; then
+    exit 1
+fi
 exit 0
