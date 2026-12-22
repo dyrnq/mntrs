@@ -172,10 +172,30 @@ jobs:
       # `issue_670_off_mode` is in this list too; it also has its own
       # step above (added for #670), so it runs twice. That is cheap
       # (~2 s) and keeps the list self-contained.
+      #
+      # The two binary-spawning CSI targets (`csi_full_integration_test`,
+      # `csi_integration_test`) start the `mntrs-csi` server as a
+      # subprocess, so that binary has to exist before they run. The
+      # build job ships it in the `target-debug` artifact, but this
+      # rebuilds it: the artifact's copy is only as fresh as the tar,
+      # and cargo's output layout for a bin target differs between
+      # cargo versions (uplifted `target/debug/mntrs-csi` vs
+      # `target/debug/build/mntrs-csi/<hash>/out/mntrs-csi-<hash>`).
+      # Rebuilding here means the binary is present in whatever layout
+      # *this* cargo uses.
+      - name: Build mntrs-csi (for the CSI integration targets)
+        if: matrix.task == 'test'
+        run: cargo build --package mntrs-csi
+
+      # `--no-fail-fast`: one red target must not hide the state of the
+      # other 23. Cargo's default stops at the first failing test
+      # binary, which turns a single defect into "no signal at all
+      # about everything after it" — the exact failure mode this issue
+      # is about.
       - name: Test (integration targets)
         if: matrix.task == 'test'
         run: |
-          cargo test --package mntrs \
+          cargo test --no-fail-fast --package mntrs \
             --test batch_delete_contract \
             --test bug_regression_test \
             --test cache_test \
