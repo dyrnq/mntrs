@@ -1981,3 +1981,8 @@ s3fs /a/pvc-3/s3mount fuse s3fs rw 0 0
         );
     }
 }
+
+// `pathPattern` expansion tests (issue #742). Kept in their own file
+// so they don't collide with the tests in `mod tests`.
+#[cfg(test)]
+mod path_pattern_test;
