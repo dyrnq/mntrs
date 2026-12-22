@@ -132,6 +132,13 @@ fn write_buffer_path_format() {
 // ============================================================
 
 /// mount_internal with invalid scheme should return error (not panic)
+///
+/// Issue #752: this used to be the canary for the Windows
+/// `is_mount_point()` bug — on Windows the probe answered "already
+/// mounted" for any path that is not a drive letter, so the call
+/// short-circuited with `Ok(())` before the storage URL was ever
+/// looked at. The request is now validated up front, on every
+/// platform, so the error is the same everywhere.
 #[test]
 fn mount_internal_invalid_scheme_returns_error() {
     let tmp = std::env::temp_dir().join(format!("mntrs-test-invalid-{}", std::process::id()));
@@ -145,7 +152,11 @@ fn mount_internal_invalid_scheme_returns_error() {
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
-    assert!(result.is_err(), "invalid scheme should fail");
+    let err = result.expect_err("invalid scheme should fail");
+    assert!(
+        err.to_string().contains("unsupported scheme"),
+        "the error must name the problem, got: {err}"
+    );
 }
 
 /// mount_internal with empty mountpoint should fail
@@ -157,7 +168,51 @@ fn mount_internal_empty_mountpoint_fails() {
         &std::collections::HashMap::new(),
         false,
     );
-    assert!(result.is_err(), "empty mountpoint should fail");
+    let err = result.expect_err("empty mountpoint should fail");
+    assert!(
+        err.to_string().contains("mountpoint must not be empty"),
+        "the error must name the problem, got: {err}"
+    );
+}
+
+/// A whitespace-only mountpoint is as unusable as an empty one —
+/// and on Windows it was exactly the input that the broken
+/// `is_mount_point()` reported as "already mounted" (issue #752).
+#[test]
+fn mount_internal_whitespace_mountpoint_fails() {
+    let result = mntrs::cmd::mount::mount_internal(
+        "s3://bucket",
+        "   \t ",
+        &std::collections::HashMap::new(),
+        false,
+    );
+    let err = result.expect_err("whitespace mountpoint should fail");
+    assert!(
+        err.to_string().contains("mountpoint must not be empty"),
+        "the error must name the problem, got: {err}"
+    );
+}
+
+/// A storage URL that does not parse is rejected before the mount
+/// machinery is touched (issue #752).
+#[test]
+fn mount_internal_unparseable_storage_url_fails() {
+    let tmp = std::env::temp_dir().join(format!("mntrs-test-badurl-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+
+    let result = mntrs::cmd::mount::mount_internal(
+        "not a url",
+        tmp.to_str().unwrap(),
+        &std::collections::HashMap::new(),
+        false,
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    let err = result.expect_err("an unparseable storage URL should fail");
+    assert!(
+        err.to_string().contains("invalid storage URL"),
+        "the error must name the problem, got: {err}"
+    );
 }
 
 /// unmount_internal with non-existent path should not panic
