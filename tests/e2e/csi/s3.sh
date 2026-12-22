@@ -683,21 +683,56 @@ log "  new md5 (pod 2): ${NEW_MD5}"
 pass "  data persisted across pod rebuild (md5 match)"
 
 # ---------- 9. volume expansion assertion ----------
-# mntrs-csi does NOT implement ControllerExpandVolume / NodeExpandVolume
-# (returns UNIMPLEMENTED). The driver also does not advertise
-# ControllerExpansion / VolumeExpansion in GetCapabilities, which is the
-# correct signal. We assert the SC + behavior reflects this.
-log "[9/10] volume expansion assertion (driver reports unimplemented)..."
-ALLOW_EXPAND=$(${KUBECTL} get sc "${DYN_SC_NAME}" -o jsonpath='{.allowVolumeExpansion}' 2>/dev/null)
-log "  StorageClass ${DYN_SC_NAME}.allowVolumeExpansion = ${ALLOW_EXPAND:-<unset>}"
-if [[ "${ALLOW_EXPAND}" == "true" ]]; then
-    fail "  allowVolumeExpansion=true but driver returns UNIMPLEMENTED" 2
-fi
-pass "  allowVolumeExpansion is not set (matches driver capability)"
+# The driver implements neither ControllerExpandVolume nor
+# NodeExpandVolume (both return UNIMPLEMENTED) and does not
+# advertise EXPAND_VOLUME. Object storage has no filesystem
+# capacity to grow, so the behaviour worth asserting is "the
+# volume stays the size it was provisioned with".
+#
+# Issue #744: the old assertion here read the StorageClass's
+# allowVolumeExpansion field — a field the *user* wrote. It said
+# nothing about the driver: even if the driver started advertising
+# EXPAND_VOLUME tomorrow, that check would have stayed green. The
+# size comparison below is about the driver.
+log "[9/10] volume expansion assertion (the driver implements no expansion)..."
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../common/csi-expansion-assert.sh"
 
-# Verify the SC doesn't claim the EXPAND capability in its CSI spec either.
-# Without an explicit EXPAND capability, external-resizer won't try to resize.
-log "  no PVC resize attempted (driver does not advertise VolumeExpansion)"
+# The driver's own answer: the capability list it hands to the
+# sidecars must not contain an expansion capability. This is the
+# assertion issue #744 asked for — "on the RPC, not on a K8s
+# object". The log line it reads is generated from the very list the
+# RPC returns, and the unit tests in csi/mntrs-csi/src/main.rs pin
+# the names.
+if ! csi_assert_no_expand_capability "${CSI_NAMESPACE}"; then
+    fail "  the driver advertises volume expansion" 2
+fi
+pass "  the driver does not advertise expansion"
+PASS=$((PASS+1))
+
+# The StorageClass is part of the same story, but it is a *user*
+# setting, not a driver capability: it says the user did not opt
+# into expansion.
+ALLOW_EXPAND=$(${KUBECTL} get sc "${DYN_SC_NAME}" -o jsonpath='{.allowVolumeExpansion}' 2>/dev/null)
+log "  StorageClass ${DYN_SC_NAME}.allowVolumeExpansion = ${ALLOW_EXPAND:-<unset>} (a user setting, not a driver capability)"
+[[ "${ALLOW_EXPAND}" != "true" ]] || \
+    fail "  the e2e's StorageClass opts into expansion, but the driver implements none" 2
+
+SIZE_BEFORE=$(csi_pvc_size "${E2E_NAMESPACE}" "${DYN_PVC_NAME}")
+log "  size before the resize request: ${SIZE_BEFORE:-<none>}"
+
+# The resize request. The API server rejects it when the
+# StorageClass does not allow expansion; when the request does get
+# through, the external-resizer gets UNIMPLEMENTED from the driver
+# and the volume stays the size it was.
+RESIZE_ERR=$(${KUBECTL} -n "${E2E_NAMESPACE}" patch pvc "${DYN_PVC_NAME}" --type=json \
+    -p='[{"op":"replace","path":"/spec.resources/requests/storage","value":"2Gi"}]' 2>&1 || true)
+log "  resize request: ${RESIZE_ERR}"
+
+if ! csi_assert_size_unchanged "${E2E_NAMESPACE}" "${DYN_PVC_NAME}" "${SIZE_BEFORE}"; then
+    fail "  the volume changed size although the driver implements no expansion" 2
+fi
+pass "  the volume did not grow (the driver implements no expansion)"
+PASS=$((PASS+1))
 
 # ---------- 10. summary ----------
 # `fail` aborts on the first failure, so reaching this point means every

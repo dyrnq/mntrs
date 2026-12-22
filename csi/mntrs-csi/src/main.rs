@@ -336,6 +336,49 @@ fn resolve_storage_url(
 use csi::*;
 
 // ============================================================
+// Advertised capabilities (issue #744)
+// ============================================================
+
+/// The controller service capabilities, spelled the way the CSI
+/// enum spells them.
+///
+/// The protobuf message carries the capability as an `i32`, so a
+/// `Debug` print of the response shows numbers (`Type: Some(Rpc(Rpc
+/// { r#type: 1 }))`). The *names* are what the sidecars read and
+/// what an operator needs to see — and they are what the e2e
+/// scripts grep for when they assert that the driver does not
+/// advertise expansion.
+fn controller_capability_names(caps: &[ControllerServiceCapability]) -> Vec<String> {
+    caps.iter()
+        .filter_map(|c| c.r#type.as_ref())
+        .filter_map(|t| match t {
+            controller_service_capability::Type::Rpc(rpc) => Some(rpc.r#type),
+        })
+        .map(
+            |v| match controller_service_capability::rpc::Type::try_from(v) {
+                Ok(t) => format!("{t:?}"),
+                Err(_) => format!("Unknown({v})"),
+            },
+        )
+        .collect()
+}
+
+/// The node service capabilities, spelled the way the CSI enum
+/// spells them. See [`controller_capability_names`].
+fn node_capability_names(caps: &[NodeServiceCapability]) -> Vec<String> {
+    caps.iter()
+        .filter_map(|c| c.r#type.as_ref())
+        .filter_map(|t| match t {
+            node_service_capability::Type::Rpc(rpc) => Some(rpc.r#type),
+        })
+        .map(|v| match node_service_capability::rpc::Type::try_from(v) {
+            Ok(t) => format!("{t:?}"),
+            Err(_) => format!("Unknown({v})"),
+        })
+        .collect()
+}
+
+// ============================================================
 // Identity Service
 // ============================================================
 
@@ -561,25 +604,35 @@ impl controller_server::Controller for ControllerService {
         &self,
         _request: Request<ControllerGetCapabilitiesRequest>,
     ) -> Result<Response<ControllerGetCapabilitiesResponse>, Status> {
+        let capabilities = vec![
+            ControllerServiceCapability {
+                r#type: Some(controller_service_capability::Type::Rpc(
+                    controller_service_capability::Rpc {
+                        r#type: controller_service_capability::rpc::Type::CreateDeleteVolume as i32,
+                    },
+                )),
+            },
+            ControllerServiceCapability {
+                r#type: Some(controller_service_capability::Type::Rpc(
+                    controller_service_capability::Rpc {
+                        r#type: controller_service_capability::rpc::Type::PublishUnpublishVolume
+                            as i32,
+                    },
+                )),
+            },
+        ];
+        // The sidecars ask for the capabilities once at startup, so
+        // this line is the driver's own answer to
+        // ControllerGetCapabilities. It is what the e2e scripts read
+        // to assert that the driver does not advertise expansion
+        // (issue #744) — a capability assertion on the driver, not on
+        // a StorageClass field the user wrote.
+        tracing::info!(
+            capabilities = ?controller_capability_names(&capabilities),
+            "csi: advertising controller service capabilities"
+        );
         Ok(Response::new(ControllerGetCapabilitiesResponse {
-            capabilities: vec![
-                ControllerServiceCapability {
-                    r#type: Some(controller_service_capability::Type::Rpc(
-                        controller_service_capability::Rpc {
-                            r#type: controller_service_capability::rpc::Type::CreateDeleteVolume
-                                as i32,
-                        },
-                    )),
-                },
-                ControllerServiceCapability {
-                    r#type: Some(controller_service_capability::Type::Rpc(
-                        controller_service_capability::Rpc {
-                            r#type: controller_service_capability::rpc::Type::PublishUnpublishVolume
-                                as i32,
-                        },
-                    )),
-                },
-            ],
+            capabilities,
         }))
     }
 
@@ -1220,24 +1273,31 @@ impl node_server::Node for NodeService {
         // the kubelet skips the call, capacity monitoring
         // shows stale data, and CSI sidecars log
         // "GetVolumeStats not supported" warnings.
-        Ok(Response::new(NodeGetCapabilitiesResponse {
-            capabilities: vec![
-                NodeServiceCapability {
-                    r#type: Some(node_service_capability::Type::Rpc(
-                        node_service_capability::Rpc {
-                            r#type: node_service_capability::rpc::Type::StageUnstageVolume as i32,
-                        },
-                    )),
-                },
-                NodeServiceCapability {
-                    r#type: Some(node_service_capability::Type::Rpc(
-                        node_service_capability::Rpc {
-                            r#type: node_service_capability::rpc::Type::GetVolumeStats as i32,
-                        },
-                    )),
-                },
-            ],
-        }))
+        let capabilities = vec![
+            NodeServiceCapability {
+                r#type: Some(node_service_capability::Type::Rpc(
+                    node_service_capability::Rpc {
+                        r#type: node_service_capability::rpc::Type::StageUnstageVolume as i32,
+                    },
+                )),
+            },
+            NodeServiceCapability {
+                r#type: Some(node_service_capability::Type::Rpc(
+                    node_service_capability::Rpc {
+                        r#type: node_service_capability::rpc::Type::GetVolumeStats as i32,
+                    },
+                )),
+            },
+        ];
+        // See the controller counterpart for why this is logged: it
+        // is the driver's own answer to NodeGetCapabilities, and it
+        // is what the e2e scripts grep for when they assert that the
+        // driver does not advertise expansion (issue #744).
+        tracing::info!(
+            capabilities = ?node_capability_names(&capabilities),
+            "csi: advertising node service capabilities"
+        );
+        Ok(Response::new(NodeGetCapabilitiesResponse { capabilities }))
     }
 
     async fn node_expand_volume(
@@ -2166,6 +2226,107 @@ s3fs /a/pvc-3/s3mount fuse s3fs rw 0 0
             lib_error, 1,
             "library ERROR events must never be filtered out"
         );
+    }
+
+    // ============================================================
+    // Advertised capabilities (issue #744)
+    //
+    // The driver implements neither ControllerExpandVolume nor
+    // NodeExpandVolume. The e2e scripts used to "assert" that by
+    // reading the StorageClass's allowVolumeExpansion field — a
+    // field the *user* wrote, which stays green even if the driver
+    // starts advertising EXPAND_VOLUME. The real signal is the
+    // capability list the driver hands to the sidecars; the log line
+    // the e2e greps for is generated from that very list.
+    // ============================================================
+
+    /// The controller's capabilities, spelled the way the CSI enum
+    /// spells them.
+    async fn controller_capabilities() -> Vec<String> {
+        use super::csi::controller_server::Controller;
+        use super::csi::ControllerGetCapabilitiesRequest;
+        use super::ControllerService;
+
+        let resp = ControllerService
+            .controller_get_capabilities(tonic::Request::new(
+                ControllerGetCapabilitiesRequest::default(),
+            ))
+            .await
+            .expect("controller_get_capabilities failed")
+            .into_inner();
+        super::controller_capability_names(&resp.capabilities)
+    }
+
+    /// The node's capabilities, spelled the way the CSI enum spells
+    /// them.
+    async fn node_capabilities() -> Vec<String> {
+        use super::csi::node_server::Node;
+        use super::csi::NodeGetCapabilitiesRequest;
+        use super::NodeService;
+
+        let resp = NodeService::new("node-1".to_string())
+            .node_get_capabilities(tonic::Request::new(NodeGetCapabilitiesRequest::default()))
+            .await
+            .expect("node_get_capabilities failed")
+            .into_inner();
+        super::node_capability_names(&resp.capabilities)
+    }
+
+    #[tokio::test]
+    async fn the_controller_does_not_advertise_expansion() {
+        let caps = controller_capabilities().await;
+        assert!(
+            !caps.iter().any(|c| c.contains("Expand")),
+            "the controller must not advertise expansion, got {caps:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_node_does_not_advertise_expansion() {
+        let caps = node_capabilities().await;
+        assert!(
+            !caps.iter().any(|c| c.contains("Expand")),
+            "the node must not advertise expansion, got {caps:?}"
+        );
+    }
+
+    /// The names the e2e scripts grep for. If a capability is
+    /// renamed in the CSI proto, the grep in
+    /// tests/e2e/common/csi-expansion-assert.sh goes stale — this
+    /// test is what notices.
+    #[tokio::test]
+    async fn the_capability_names_are_the_ones_the_e2e_greps_for() {
+        assert_eq!(
+            controller_capabilities().await,
+            vec!["CreateDeleteVolume", "PublishUnpublishVolume"]
+        );
+        assert_eq!(
+            node_capabilities().await,
+            vec!["StageUnstageVolume", "GetVolumeStats"]
+        );
+    }
+
+    /// The driver answers the expand RPCs with UNIMPLEMENTED, so a
+    /// sidecar that asks for an expansion gets a clear answer
+    /// instead of a timeout.
+    #[tokio::test]
+    async fn the_expand_rpcs_are_unimplemented() {
+        use super::csi::controller_server::Controller;
+        use super::csi::node_server::Node;
+        use super::csi::{ControllerExpandVolumeRequest, NodeExpandVolumeRequest};
+        use super::{ControllerService, NodeService};
+
+        let err = ControllerService
+            .controller_expand_volume(tonic::Request::new(ControllerExpandVolumeRequest::default()))
+            .await
+            .expect_err("controller_expand_volume must not succeed");
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
+
+        let err = NodeService::new("node-1".to_string())
+            .node_expand_volume(tonic::Request::new(NodeExpandVolumeRequest::default()))
+            .await
+            .expect_err("node_expand_volume must not succeed");
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
     }
 }
 
