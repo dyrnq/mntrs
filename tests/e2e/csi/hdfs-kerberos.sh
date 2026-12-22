@@ -823,13 +823,50 @@ log "  new md5 (pod 2): ${NEW_MD5}"
 pass "  data persisted across pod rebuild (md5 match)"
 
 # ---------- 8. volume expansion (pvc resize assertion) ----------
-log "[8/9] volume expansion assertion..."
-# CSI spec requires ControllerExpandVolume for resize; our driver currently
-# doesn't implement it. Assert we get the expected error instead of hanging.
+# The driver implements neither ControllerExpandVolume nor
+# NodeExpandVolume (both return UNIMPLEMENTED) and does not
+# advertise EXPAND_VOLUME. Object storage has no filesystem
+# capacity to grow, so the behaviour worth asserting is "the
+# volume stays the size it was provisioned with".
+#
+# Issue #744: this phase used to ask for the resize and only log
+# the result — the comment said "Assert we get the expected error"
+# but nothing was compared, `|| true` swallowed the patch's error
+# and the PVC was never read back, so the phase passed no matter
+# what the driver did. Now the size is captured before the
+# request and compared after it, and a PVC left in a
+# resize-pending state fails the phase.
+log "[8/9] volume expansion assertion (the driver implements no expansion)..."
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../common/csi-expansion-assert.sh"
+
+# The driver's own answer: the capability list it hands to the
+# sidecars must not contain an expansion capability. This is the
+# assertion issue #744 asked for — "on the RPC, not on a K8s
+# object". The log line it reads is generated from the very list the
+# RPC returns, and the unit tests in csi/mntrs-csi/src/main.rs pin
+# the names.
+if ! csi_assert_no_expand_capability "${CSI_NAMESPACE}"; then
+    fail "  the driver advertises volume expansion" 2
+fi
+pass "  the driver does not advertise expansion"
+PASS=$((PASS+1))
+
+SIZE_BEFORE=$(csi_pvc_size "${E2E_NAMESPACE}" "${DYN_PVC_NAME}")
+log "  size before the resize request: ${SIZE_BEFORE:-<none>}"
+
+# The resize request. The API server rejects it when the
+# StorageClass does not allow expansion; when the request does get
+# through, the external-resizer gets UNIMPLEMENTED from the driver
+# and the volume stays the size it was.
 RESIZE_ERR=$(${KUBECTL} -n "${E2E_NAMESPACE}" patch pvc "${DYN_PVC_NAME}" --type=json \
-    -p='[{"op":"replace","path":"/spec/resources/requests/storage","value":"2Gi"}]' 2>&1 || true)
-log "  resize result: ${RESIZE_ERR}"
-log "  expansion assertion: CSI driver does not support expansion (expected)"
+    -p='[{"op":"replace","path":"/spec.resources/requests/storage","value":"2Gi"}]' 2>&1 || true)
+log "  resize request: ${RESIZE_ERR}"
+
+if ! csi_assert_size_unchanged "${E2E_NAMESPACE}" "${DYN_PVC_NAME}" "${SIZE_BEFORE}"; then
+    fail "  the volume changed size although the driver implements no expansion" 2
+fi
+pass "  the volume did not grow (the driver implements no expansion)"
+PASS=$((PASS+1))
 
 # ---------- 9. summary ----------
 # `fail` aborts on the first failure, so reaching this point means every

@@ -253,9 +253,9 @@ log "  HDFS ready ($(${KUBECTL} -n "${HDFS_NAMESPACE}" exec hdfs -- su - hdfs -c
 
 # ---------- 1. build & push image ----------
 if [[ "${SKIP_BUILD:-0}" == "1" ]]; then
-    log "[1/8] skip build (SKIP_BUILD=1), using ${IMAGE}"
+    log "[1/9] skip build (SKIP_BUILD=1), using ${IMAGE}"
 else
-    log "[1/8] building mntrs-csi (glibc)..."
+    log "[1/9] building mntrs-csi (glibc)..."
     rustup target add x86_64-unknown-linux-gnu 2>/dev/null || true
     (cd "${REPO_ROOT}" && cargo build --release --package mntrs-csi --target x86_64-unknown-linux-gnu)
     cp "${REPO_ROOT}/target/x86_64-unknown-linux-gnu/release/mntrs-csi" "${REPO_ROOT}/docker/csi/mntrs-csi"
@@ -272,9 +272,9 @@ fi
 
 # ---------- 2. deploy csi-mntrs ----------
 if [[ "${SKIP_DEPLOY:-0}" == "1" ]]; then
-    log "[2/8] skip deploy (SKIP_DEPLOY=1)"
+    log "[2/9] skip deploy (SKIP_DEPLOY=1)"
 else
-    log "[2/8] deploying csi-mntrs to ${CSI_NAMESPACE}..."
+    log "[2/9] deploying csi-mntrs to ${CSI_NAMESPACE}..."
 
     DEPLOY_DIR="$(mktemp -d)"
     SRC="${REPO_ROOT}/csi/deploy/kubernetes/1.20"
@@ -322,7 +322,7 @@ else
 fi
 
 # ---------- 3. create test data in HDFS ----------
-log "[3/8] creating test data in HDFS..."
+log "[3/9] creating test data in HDFS..."
 # The HDFS Pod boots with drwxr-xr-x on / (owner hdfs:supergroup).
 # With simple auth, opendal authenticates as the OS user (root inside its
 # container), so it can't write to / without this chmod. See
@@ -336,7 +336,7 @@ ${KUBECTL} -n "${HDFS_NAMESPACE}" exec hdfs -- su - hdfs -c "/opt/hadoop/bin/hdf
 log "  test data ready"
 
 # ---------- 4. create PV + PVC + test pod ----------
-log "[4/8] creating PV + PVC + test pod..."
+log "[4/9] creating PV + PVC + test pod..."
 
 cat <<EOF | ${KUBECTL} apply -f -
 apiVersion: v1
@@ -380,7 +380,7 @@ log "  waiting for test pod Ready..."
 ${KUBECTL} -n "${E2E_NAMESPACE}" wait --for=condition=Ready pod/"${E2E_POD_NAME}" --timeout=120s
 
 # ---------- 5. run e2e tests ----------
-log "[5/8] running e2e tests in pod..."
+log "[5/9] running e2e tests in pod..."
 # PASS / FAIL are initialized with the helpers at the top of the script,
 # so failures in the setup phases are counted as well (issue #738).
 
@@ -429,7 +429,7 @@ fi
 pass "  cleanup removed _ci_* files"
 
 # ---------- 6. dynamic provision e2e ----------
-log "[6/8] dynamic provision e2e (StorageClass.parameters + CreateVolume)..."
+log "[6/9] dynamic provision e2e (StorageClass.parameters + CreateVolume)..."
 ${KUBECTL} -n "${E2E_NAMESPACE}" delete pod "${E2E_POD_NAME}" --force --grace-period=0 --ignore-not-found 2>/dev/null
 ${KUBECTL} -n "${E2E_NAMESPACE}" delete pvc "${E2E_PVC_NAME}" --ignore-not-found 2>/dev/null
 ${KUBECTL} delete pv "${E2E_PV_NAME}" --ignore-not-found 2>/dev/null
@@ -527,7 +527,7 @@ ${KUBECTL} -n "${E2E_NAMESPACE}" exec "${DYN_POD_NAME}" -- \
 # Core CSI guarantee: data persists across pod recreation. Same
 # PVC, different pod. Exercises the full mntrs-csi publish path
 # a second time without rebuilding the StorageClass / PV.
-log "[7/8] pod rebuild persistence..."
+log "[7/9] pod rebuild persistence..."
 
 # 1. Write 1 MiB random data and capture its md5 inside pod 1.
 ORIG_MD5=$(${KUBECTL} -n "${E2E_NAMESPACE}" exec "${DYN_POD_NAME}" -- \
@@ -593,10 +593,51 @@ log "  new md5 (pod 2): ${NEW_MD5}"
 
 pass "  data persisted across pod rebuild (md5 match)"
 
-# ---------- 8. summary ----------
+# ---------- 8. volume expansion assertion ----------
+# The driver implements neither ControllerExpandVolume nor
+# NodeExpandVolume (both return UNIMPLEMENTED) and does not
+# advertise EXPAND_VOLUME. Object storage has no filesystem
+# capacity to grow, so the behaviour worth asserting is "the volume
+# stays the size it was provisioned with".
+#
+# Issue #744: hdfs.sh had no expansion phase at all, and the two
+# scripts that had one "asserted" it in ways that could not fail —
+# the kerberos one only logged the result of the resize request,
+# the s3 one checked a StorageClass field the *user* wrote.
+#
+# This script does not send the resize request itself: the request
+# mutates a PVC in the cluster the script runs against, and that
+# cluster is not always the disposable one a CI job owns. The
+# request — and the comparison of the capacity before and after it
+# — is done by the s3 and kerberos scripts against the same driver.
+# What is checked here is the driver-side answer (the capability
+# list the driver hands to the sidecars) and the cluster-side steady
+# state.
+log "[8/9] volume expansion assertion (the driver implements no expansion)..."
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../common/csi-expansion-assert.sh"
+
+# The driver's own answer: the capability list it hands to the
+# sidecars must not contain an expansion capability. This is the
+# assertion issue #744 asked for — "on the RPC, not on a K8s
+# object". The log line it reads is generated from the very list the
+# RPC returns, and the unit tests in csi/mntrs-csi/src/main.rs pin
+# the names.
+if ! csi_assert_no_expand_capability "${CSI_NAMESPACE}"; then
+    fail "  the driver advertises volume expansion" 2
+fi
+pass "  the driver does not advertise expansion"
+PASS=$((PASS+1))
+
+if ! csi_assert_provisioned_size "${E2E_NAMESPACE}" "${DYN_PVC_NAME}"; then
+    fail "  the volume is not the size it was provisioned with" 2
+fi
+pass "  the volume is exactly the size it was provisioned with"
+PASS=$((PASS+1))
+
+# ---------- 9. summary ----------
 # `fail` aborts on the first failure, so reaching this point means every
 # check passed. The tally is printed here on the success path and by
 # cleanup() on the failure path (a failing run never reaches this line).
-log "[8/8] e2e done: ${PASS} passed, ${FAIL} failed"
+log "[9/9] e2e done: ${PASS} passed, ${FAIL} failed"
 [[ "${FAIL}" -eq 0 ]] || exit 2
 exit 0
