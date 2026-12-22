@@ -3,3 +3,35 @@ kind: StorageClass
 metadata:
   name: mntrs
 provisioner: csi-mntrs
+parameters:
+  # The backend every PVC provisioned from this StorageClass mounts.
+  # REQUIRED — edit it to point at your bucket before applying.
+  #
+  # Without a storage parameter the driver has no backend to mount and
+  # falls back to `memory://<pvc-name>`: an ephemeral volume that lives
+  # in the controller's memory. Such a PVC provisions fine, mounts fine,
+  # reads and writes fine — and loses every byte when the pod restarts,
+  # and is not shared between nodes. Nothing in the driver or in
+  # Kubernetes says so (issue #743).
+  storage: "s3://mntrs-bucket"
+  # Fixed key prefix, joined between the backend URL and the per-PVC
+  # path pattern. Optional.
+  # prefix: "k8s-pv"
+  # Per-PVC suffix; `${.PVC.namespace}` / `${.PVC.name}` are expanded.
+  # Optional.
+  # pathPattern: "${.PVC.namespace}/${.PVC.name}"
+  #
+  # S3 / MinIO also usually needs these. They are passed through to the
+  # mount as backend options — the driver reads exactly these names
+  # (`endpoint`, `region`, `access-key`, `secret-key`); anything else is
+  # ignored.
+  # region: "us-east-1"
+  # endpoint: "http://minio.minio:9000"
+  # access-key: "ACCESS_KEY_ID"
+  # secret-key: "SECRET_ACCESS_KEY"
+
+# `reclaimPolicy` is deliberately not set here. The driver's DeleteVolume
+# is a no-op — it never deletes objects from the backend — so `Delete`
+# (the default) only removes the Kubernetes PV object while the data stays
+# exactly where it is. Deleting real objects out of a shared bucket prefix
+# is not something a storage driver should do behind your back.

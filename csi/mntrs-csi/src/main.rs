@@ -13,6 +13,11 @@ use tonic::{Request, Response, Status};
 
 mod csi;
 
+// Manifest ↔ driver key-set drift guard (issue #743). Kept in its own
+// file so it does not collide with the tests in `mod tests`.
+#[cfg(test)]
+mod manifest_keys_test;
+
 // ============================================================
 // ControllerPublishVolume bookkeeping (issue #41)
 // ============================================================
@@ -710,13 +715,38 @@ impl node_server::Node for NodeService {
             ));
         }
 
-        // Already mounted? Skip
+        // Already mounted? Only if it is the same volume.
+        //
+        // Issue #747: the short-circuit used to run first and only
+        // asked "is there a mount at this path?". Without the storage
+        // URL the driver cannot tell whether that mount is *this*
+        // volume's — so a staging path reused for another volume
+        // (re-created PV with the same name, inline ephemeral volume
+        // whose backend changed) silently served the previous
+        // volume's data, and both RPCs reported success.
         if is_mountpoint(&staging_path) {
-            tracing::info!(volume_id, staging=%staging_path, "stage already mounted");
+            match parse_volume_context(&vol_ctx, &volume_id) {
+                Ok((storage_url, _, _)) => {
+                    let existing =
+                        mntrs::cmd::mount::classify_existing_mount(&staging_path, &storage_url);
+                    classify_staged(existing, &staging_path, &storage_url)?;
+                }
+                Err(e) => {
+                    // A volume context we cannot parse means we cannot
+                    // *verify* the backend — it is not a reason to
+                    // fail an idempotent retry that used to succeed.
+                    tracing::warn!(
+                        volume_id,
+                        error=%e,
+                        "cannot verify the backend of an already-mounted staging path"
+                    );
+                }
+            }
             return Ok(Response::new(NodeStageVolumeResponse::default()));
         }
 
         let (storage_url, read_only, mut opts) = parse_volume_context(&vol_ctx, &volume_id)?;
+
         let _volume_id = encode_volume_id(&storage_url);
         let _ = std::fs::create_dir_all(&staging_path);
 
@@ -902,6 +932,31 @@ impl node_server::Node for NodeService {
 
         // Idempotency: already published to this target?
         if is_mountpoint(&target_path) {
+            // The bind mount at `target_path` sources the staging
+            // path, so what the pod ends up reading is whatever is
+            // mounted at the *staging* path. Check that it serves
+            // this volume's backend before handing it over — the
+            // same reuse hazard as NodeStageVolume (issue #747).
+            match parse_volume_context(&req.volume_context, &volume_id) {
+                Ok((storage_url, _, _)) => {
+                    let existing = mntrs::cmd::mount::classify_existing_mount(
+                        &staging_target_path,
+                        &storage_url,
+                    );
+                    classify_staged(existing, &staging_target_path, &storage_url)?;
+                }
+                Err(e) => {
+                    // The publish path does not need the volume
+                    // context otherwise. A context we cannot parse
+                    // only means we cannot *verify* the backend —
+                    // it is not a reason to fail an idempotent retry.
+                    tracing::warn!(
+                        volume_id,
+                        error=%e,
+                        "cannot verify the staging backend for an already-published target"
+                    );
+                }
+            }
             tracing::info!(volume_id, target=%target_path, "already mounted (bind)");
             // Reflect this in our internal map so a later
             // unpublish for the same volume_id works
@@ -1367,6 +1422,67 @@ fn parse_volume_context(
     Ok((storage, read_only, opts))
 }
 
+/// Decide what to do about a mount that already exists at a path.
+///
+/// Issue #747: the "already mounted" short-circuits in `NodeStageVolume`
+/// and `NodePublishVolume` only asked "is there a mount at this path?"
+/// — never "is it a mount of *this* volume?". The registry already
+/// records the storage URL of every mount, so the question can be
+/// answered; this function turns the answer into a CSI status.
+///
+/// The decision is split out from the handlers so it can be
+/// unit-tested without a filesystem.
+fn classify_staged(
+    existing: mntrs::cmd::mount::ExistingMount,
+    staging_path: &str,
+    storage_url: &str,
+) -> Result<(), Status> {
+    use mntrs::cmd::mount::ExistingMount;
+    match existing {
+        ExistingMount::SameVolume => {
+            tracing::info!(
+                staging=%staging_path,
+                storage=%storage_url,
+                "stage already mounted"
+            );
+            Ok(())
+        }
+        ExistingMount::DifferentVolume { mounted } => {
+            tracing::warn!(
+                staging=%staging_path,
+                requested=%storage_url,
+                mounted=%mounted,
+                "staging path is already mounted from a different backend"
+            );
+            eprintln!(
+                "mntrs-csi: {staging_path} is already mounted from a different backend \
+                 ({mounted}); refusing to hand it to a volume that wants {storage_url}"
+            );
+            Err(Status::failed_precondition(format!(
+                "staging path {staging_path} is already mounted from a different backend \
+                 ({mounted}); refusing to reuse it for {storage_url}"
+            )))
+        }
+        ExistingMount::Unregistered => {
+            // The registry is per-user; a mount made by another
+            // process (or before the registry existed) leaves no row.
+            // We cannot prove it is the same volume — say so loudly,
+            // but do not break the retry path.
+            tracing::warn!(
+                staging=%staging_path,
+                storage=%storage_url,
+                "staging path is already mounted but the mount registry has no record \
+                 of it — assuming it is the same volume"
+            );
+            eprintln!(
+                "mntrs-csi: {staging_path} is already mounted but not in the mount \
+                 registry; assuming it is the same volume ({storage_url})"
+            );
+            Ok(())
+        }
+    }
+}
+
 /// Resolve the CSI socket path with three precedence levels.
 ///
 /// Precedence (highest first):
@@ -1512,6 +1628,77 @@ mod tests {
             .expect("create_volume failed");
         let vol = resp.into_inner().volume.expect("no volume in response");
         (vol.volume_id, vol.volume_context)
+    }
+
+    // ============================================================
+    // Already-mounted classification (issue #747)
+    //
+    // NodeStageVolume / NodePublishVolume short-circuit on "is there
+    // a mount at this path?". Before #747 they never asked whether
+    // that mount served *this* volume's backend, so a staging path
+    // reused for another volume silently served the previous volume's
+    // data and both RPCs reported success.
+    // ============================================================
+
+    /// A staging path that is already mounted from a *different*
+    /// backend must be refused, and the refusal must name the backend
+    /// that is actually there — otherwise the operator sees a bare
+    /// "failed precondition" with no way to tell which mount to tear
+    /// down.
+    #[test]
+    fn a_staging_path_with_a_different_backend_is_refused() {
+        let err = super::classify_staged(
+            mntrs::cmd::mount::ExistingMount::DifferentVolume {
+                mounted: "s3://other-bucket".to_string(),
+            },
+            "/var/lib/kubelet/staging/pvc-1",
+            "s3://my-bucket",
+        )
+        .expect_err("a different backend must not be handed to this volume");
+        assert_eq!(
+            err.code(),
+            tonic::Code::FailedPrecondition,
+            "a backend mismatch is a precondition failure, not an internal error"
+        );
+        assert!(
+            err.message().contains("s3://other-bucket"),
+            "the error must name the mounted backend, got: {err:?}"
+        );
+        assert!(
+            err.message().contains("s3://my-bucket"),
+            "the error must name the requested backend, got: {err:?}"
+        );
+    }
+
+    /// Re-staging the *same* volume is an idempotent retry: kubelet
+    /// does it on every remount, so it must succeed.
+    #[test]
+    fn the_same_volume_may_be_staged_again() {
+        assert!(
+            super::classify_staged(
+                mntrs::cmd::mount::ExistingMount::SameVolume,
+                "/var/lib/kubelet/staging/pvc-1",
+                "s3://my-bucket",
+            )
+            .is_ok(),
+            "re-staging the same volume must succeed"
+        );
+    }
+
+    /// A mount with no registry row cannot be proven either way. We
+    /// allow it (the alternative breaks the retry path for mounts made
+    /// by another user) but it must not pass silently.
+    #[test]
+    fn an_unregistered_mount_is_allowed() {
+        assert!(
+            super::classify_staged(
+                mntrs::cmd::mount::ExistingMount::Unregistered,
+                "/var/lib/kubelet/staging/pvc-1",
+                "s3://my-bucket",
+            )
+            .is_ok(),
+            "an unregistered mount must not block the stage"
+        );
     }
 
     #[test]
@@ -1981,3 +2168,8 @@ s3fs /a/pvc-3/s3mount fuse s3fs rw 0 0
         );
     }
 }
+
+// `pathPattern` expansion tests (issue #742). Kept in their own file
+// so they don't collide with the tests in `mod tests`.
+#[cfg(test)]
+mod path_pattern_test;

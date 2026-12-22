@@ -14,12 +14,17 @@ spec:
     driver: csi-mntrs
     volumeHandle: data-id
     volumeAttributes:
-      storage: "s3://my-bucket"
-      prefix: "k8s-pv/data-id"
-      s3-provider: "Minio"
-      s3-endpoint: "http://minio.minio:9000"
-      s3-access-key-id: "ACCESS_KEY_ID"
-      s3-secret-access-key: "SECRET_ACCESS_KEY"
+      # `storage` is the complete backend URL — the driver does not
+      # join a `prefix` / `pathPattern` into a volume context (that
+      # only happens while a StorageClass is being provisioned), so
+      # the key prefix has to be part of the URL here.
+      storage: "s3://my-bucket/k8s-pv/data-id"
+      # The driver reads exactly these option names; anything else is
+      # silently ignored.
+      region: "us-east-1"
+      endpoint: "http://minio.minio:9000"
+      access-key: "ACCESS_KEY_ID"
+      secret-key: "SECRET_ACCESS_KEY"
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
