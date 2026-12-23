@@ -173,6 +173,13 @@ cleanup() {
     # script remains in effect. The --ignore-not-found + 2>/dev/null
     # suppress noise; || true keeps errexit happy.
     ${KUBECTL} delete pod "${E2E_POD_NAME}" -n "${E2E_NAMESPACE}" --force --grace-period=0 --ignore-not-found 2>/dev/null || true
+    # The second pod of the shared-volume phase (issue #755). The
+    # phase deletes it itself; this is the safety net for a run that
+    # failed in the middle of it — a pod that still holds the PVC
+    # would block the PVC delete below.
+    if [[ -n "${E2E_SHARED_POD_NAME:-}" ]]; then
+        ${KUBECTL} delete pod "${E2E_SHARED_POD_NAME}" -n "${E2E_NAMESPACE}" --force --grace-period=0 --ignore-not-found 2>/dev/null || true
+    fi
     ${KUBECTL} delete pvc "${E2E_PVC_NAME}" -n "${E2E_NAMESPACE}" --ignore-not-found 2>/dev/null || true
     ${KUBECTL} delete pv "${E2E_PV_NAME}" --ignore-not-found 2>/dev/null || true
     # Dynamic provision e2e resources (the dynamic pod, its rebuild
@@ -393,7 +400,8 @@ csi_e2e_assert_no_ci_leftovers() {
     pass "  cleanup removed _ci_* files"
 }
 
-# The static phase: the I/O suite plus the two cleanup assertions.
+# The static phase: the I/O suite, the two cleanup assertions and
+# the shared-volume phase.
 #
 # $1 = the pod to run in
 csi_e2e_run_static_phase() {
@@ -402,6 +410,9 @@ csi_e2e_run_static_phase() {
     ls_final=$(${KUBECTL} -n "${E2E_NAMESPACE}" exec "${pod}" -- ls -la /data)
     assert_in "cleanup removed test files" "${E2E_LS_NEEDLE}" "${ls_final}"
     csi_e2e_assert_no_ci_leftovers "${ls_final}"
+    # A second pod on the same volume — the publish-conflict
+    # semantics, against a real cluster (issue #755).
+    csi_e2e_run_shared_volume_phase "${pod}" "${E2E_PVC_NAME}" "${pod}-2"
 }
 
 # The dynamic phase's I/O suite (no leftover check — the dynamic phase
@@ -410,6 +421,123 @@ csi_e2e_run_static_phase() {
 # $1 = the pod to run in
 csi_e2e_run_dynamic_phase_io() {
     csi_e2e_assert_io_suite "$1" "dynamic: "
+}
+
+# ---------- the publish-conflict semantics (issue #755) ----------
+# The CSI spec's ALREADY_EXISTS for NodePublishVolume means "this
+# target path is already published by *another volume*". It does NOT
+# mean "this volume was published before": the kubelet gives every
+# pod its own target path, so a second pod on the same
+# ReadWriteMany volume is the *normal* case and its publish must
+# succeed.
+#
+# The old driver keyed its publish table by volume id and answered
+# ALREADY_EXISTS whenever the same volume came back on a different
+# target path. In a cluster that meant two things:
+#
+#   * a second pod on a RWX volume never mounts at all — the kubelet
+#     gives up with "rpc error: code = AlreadyExists"; and
+#   * a pod recreated after `kubectl delete pod --force` hits the
+#     kubelet's "unpublish + re-stage" recovery path, which tears the
+#     staging FUSE mount down and re-creates it, so the new pod reads
+#     the backend copy instead of the bytes the dead pod had written
+#     (issue #755 — the e2e md5 mismatch).
+#
+# The driver's decision table is unit-tested in
+# csi/mntrs-csi/src/main.rs, and the same file pins the gRPC status
+# code. What this phase adds is the cluster-side half: the second
+# pod must become Ready and must see the same data.
+#
+# The two pods have to land on the same node for the check to mean
+# anything — on different nodes they are two independent publishes.
+# The e2e cluster is a single-node k3s, and the drivers that pin
+# their pods (NODE_SELECTOR) pin both of them to the same node.
+#
+# $1 = the pod that already runs on the volume
+# $2 = the PVC that pod uses
+# $3 = the name to give the second pod
+csi_e2e_run_shared_volume_phase() {
+    local first_pod="$1" pvc="$2" second_pod="$3"
+    local second_out i
+
+    # Remember the name so cleanup() can take the pod down even when
+    # this phase fails half way through.
+    E2E_SHARED_POD_NAME="${second_pod}"
+
+    log "  starting a second pod on ${pvc} (${second_pod}) — the same volume, a different target path"
+    csi_e2e_apply_test_pod "${second_pod}" "${pvc}"
+
+    if ! csi_e2e_wait_pod_ready "${second_pod}" 120s; then
+        _csi_publish_conflict_evidence "${second_pod}"
+        fail "  the second pod on ${pvc} never became Ready — the driver rejected the publish" 2
+    fi
+    pass "  the second pod on the same volume became Ready (the publish was not a conflict)"
+
+    second_out=$(${KUBECTL} -n "${E2E_NAMESPACE}" exec "${second_pod}" -- \
+        cat "/data/${E2E_PREEXISTING_PATH}" 2>&1 || true)
+    assert_in "the second pod sees the same data" "${E2E_PREEXISTING_TEXT}" "${second_out}"
+
+    # Take the second pod down again: the next phase deletes the PVC,
+    # and a pod that still holds it blocks that delete on the PVC
+    # protection finalizer.
+    ${KUBECTL} -n "${E2E_NAMESPACE}" delete pod "${second_pod}" \
+        --force --grace-period=0 --ignore-not-found 2>/dev/null || true
+    for i in $(seq 1 30); do
+        if ! ${KUBECTL} -n "${E2E_NAMESPACE}" get pod "${second_pod}" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 1
+    done
+}
+
+# Print what the cluster and the driver said about a publish the
+# kubelet rejected. The reason is in the nodeplugin's log and in the
+# pod's events, not in the kubectl output.
+#
+# $1 = the pod that never became Ready
+_csi_publish_conflict_evidence() {
+    local pod="$1"
+    log "  the nodeplugin's publish lines:"
+    csi_driver_log "${CSI_NAMESPACE}" "app=csi-nodeplugin-mntrs" 2>/dev/null \
+        | grep -E 'publish|staging|bind mount' | tail -20 >&2 || true
+    log "  the pod's mount events:"
+    ${KUBECTL} -n "${E2E_NAMESPACE}" describe pod "${pod}" 2>&1 \
+        | grep -iE 'mount|failed|error' | tail -20 >&2 || true
+}
+
+# Assert that the driver never reported a publish conflict.
+#
+# The driver logs one line per conflict:
+#
+#   publish conflict: target path is already published by another volume
+#
+# A conflict is only legitimate when two *different* volumes fight
+# over the same target path. This e2e has one volume per target
+# path, so every such line is a false conflict — the issue #755
+# regression, which sent the kubelet down its "unpublish + re-stage"
+# recovery path and made the pod read the backend copy instead of
+# what the previous pod had written.
+#
+# The md5 comparison in the rebuild phase does not catch it: when the
+# backend copy happens to be right, the recovery path still produces
+# the right md5.
+csi_e2e_assert_no_publish_conflict() {
+    local node_log conflicts
+
+    node_log=$(csi_driver_log "${CSI_NAMESPACE}" "app=csi-nodeplugin-mntrs")
+
+    # Guard against a vacuous check: if the nodeplugin's log cannot be
+    # read, "no conflict line" would hold for the wrong reason.
+    if ! grep -qE 'mntrs_csi:|advertising node service capabilities' <<<"${node_log}"; then
+        fail "  the nodeplugin's log carries none of the driver's own lines — the publish-conflict check would be vacuous" 2
+    fi
+
+    conflicts=$(grep -F 'publish conflict' <<<"${node_log}" || true)
+    if [[ -n "${conflicts}" ]]; then
+        printf '%s\n' "${conflicts}" >&2
+        fail "  the driver reported a publish conflict — a volume that was published before is not a conflict" 2
+    fi
+    pass "  the driver reported no publish conflict"
 }
 
 # ---------- the dynamic volume ----------
@@ -524,6 +652,12 @@ csi_e2e_run_rebuild_phase() {
         fail "md5 mismatch after pod rebuild: ${orig_md5} != ${new_md5} (data NOT persisted across pod recreation)"
 
     pass "  data persisted across pod rebuild (md5 match)"
+
+    # This is the last phase that publishes anything, so the
+    # nodeplugin's log now holds every publish of the whole run: a
+    # publish conflict anywhere in it is a false conflict (issue
+    # #755).
+    csi_e2e_assert_no_publish_conflict
 }
 
 # ---------- volume expansion (issue #744) ----------

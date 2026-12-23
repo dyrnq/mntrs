@@ -2576,6 +2576,139 @@ s3fs /a/pvc-3/s3mount fuse s3fs rw 0 0
             .expect_err("node_expand_volume must not succeed");
         assert_eq!(err.code(), tonic::Code::Unimplemented);
     }
+
+    // ============================================================
+    // The publish conflict, at the RPC level (issue #755)
+    //
+    // `classify_publish` pins the decision table; these pin what the
+    // RPC answers *with*. The distinction is not cosmetic: the
+    // kubelet reacts to ALREADY_EXISTS by unmounting the target path
+    // and re-staging the volume, which tears the staging FUSE mount
+    // down and re-creates it — so the new holder of that path reads
+    // the backend copy instead of the bytes the previous holder had
+    // written (issue #755).
+    //
+    // The CSI spec asks for ALREADY_EXISTS in exactly one of the
+    // three cases: the target path is taken by *another volume*.
+    // ============================================================
+
+    /// A path that is mounted right now.
+    ///
+    /// The conflict check asks the kernel's mount table whether
+    /// something is mounted at the target path — that answer is what
+    /// separates "a conflict" from "a fresh publish". The root
+    /// filesystem is mounted on every Linux, so it is the one path a
+    /// test can rely on without mounting anything itself.
+    #[cfg(target_os = "linux")]
+    const MOUNTED_TARGET: &str = "/";
+
+    /// A publish request for `volume_id` at `target_path`.
+    ///
+    /// The staging path is deliberately one that is not mounted: the
+    /// driver answers "staging path not mounted" for it, which is a
+    /// *different* answer from ALREADY_EXISTS. That is enough to
+    /// tell the two apart, and it keeps the test free of a real
+    /// FUSE mount.
+    #[cfg(target_os = "linux")]
+    fn publish_request(volume_id: &str, target_path: &str) -> super::csi::NodePublishVolumeRequest {
+        use super::csi::NodePublishVolumeRequest;
+        NodePublishVolumeRequest {
+            volume_id: volume_id.to_string(),
+            target_path: target_path.to_string(),
+            staging_target_path: "/mntrs-not-staged".to_string(),
+            volume_capability: Some(Default::default()),
+            ..Default::default()
+        }
+    }
+
+    /// The one genuine conflict: another volume owns this target
+    /// path. The CSI spec asks for ALREADY_EXISTS here — and only
+    /// here.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_target_owned_by_another_volume_is_rejected_with_already_exists() {
+        use super::csi::node_server::Node;
+        use tonic::Code;
+
+        let svc = super::NodeService::new("node-1".to_string());
+        svc.record_target(MOUNTED_TARGET, "vol-owner", false);
+
+        let err = svc
+            .node_publish_volume(tonic::Request::new(publish_request(
+                "vol-other",
+                MOUNTED_TARGET,
+            )))
+            .await
+            .expect_err("publishing over another volume's target path must fail");
+
+        assert_eq!(
+            err.code(),
+            Code::AlreadyExists,
+            "a target path owned by another volume is the one case the spec asks \
+             to be reported as ALREADY_EXISTS"
+        );
+        assert!(
+            err.message().contains("vol-owner"),
+            "the error must name the volume that owns the target path: {}",
+            err.message()
+        );
+    }
+
+    /// Re-publishing the very same target path is the kubelet's
+    /// idempotent retry — it must succeed.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn re_publishing_our_own_target_succeeds() {
+        use super::csi::node_server::Node;
+
+        let svc = super::NodeService::new("node-1".to_string());
+        svc.record_target(MOUNTED_TARGET, "vol-1", false);
+
+        svc.node_publish_volume(tonic::Request::new(publish_request(
+            "vol-1",
+            MOUNTED_TARGET,
+        )))
+        .await
+        .expect("re-publishing our own target path must succeed");
+    }
+
+    /// The same volume on a *different* target path is the normal
+    /// case — a second pod on a ReadWriteMany volume, or the new pod
+    /// after a force delete. It must not be reported as a conflict:
+    /// the old driver keyed its table by volume id and answered
+    /// ALREADY_EXISTS here, which sent the kubelet down its
+    /// "unpublish + re-stage" recovery path (issue #755).
+    ///
+    /// The publish itself fails — the staging path is not mounted —
+    /// but it must fail *there*, past the conflict check.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_same_volume_on_another_target_is_not_a_conflict() {
+        use super::csi::node_server::Node;
+        use tonic::Code;
+
+        let svc = super::NodeService::new("node-1".to_string());
+        svc.record_target("/mnt/target-a", "vol-1", false);
+
+        let err = svc
+            .node_publish_volume(tonic::Request::new(publish_request(
+                "vol-1",
+                "/mnt/target-b",
+            )))
+            .await
+            .expect_err("the staging path is not mounted, so the publish cannot succeed");
+
+        assert_ne!(
+            err.code(),
+            Code::AlreadyExists,
+            "the same volume on a fresh target path is not a conflict"
+        );
+        assert_eq!(
+            err.code(),
+            Code::Internal,
+            "the publish must fail on the missing staging path, not on a conflict"
+        );
+    }
 }
 
 // `pathPattern` expansion tests (issue #742). Kept in their own file
