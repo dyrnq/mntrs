@@ -37,6 +37,13 @@
 #   1  setup failure (build, push, deploy)
 #   2  test failure (e2e operation mismatch)
 #
+# The backend-independent half of this script — the helpers, cleanup(),
+# the image build, the driver deploy, the assertion suites, the pod
+# rebuild and the expansion phase — lives in
+# tests/e2e/common/csi-e2e-core.sh (issue #740). What is left here is
+# the HDFS-specific part: the HDFS Pod check, the test data and the
+# volumeAttributes that point at the NameNode.
+#
 set -euo pipefail
 
 # ---------- configuration ----------
@@ -70,65 +77,29 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." >/dev/null 2>&1 && pwd)"
 KUBECTL="kubectl --kubeconfig ${KUBECONFIG}"
 STORAGE_URL="hdfs://${HDFS_HOST}/"
 
+# The dynamically provisioned resources (phase 6).
+DYN_SC_NAME="mntrs-dyn-hdfs-e2e"
+DYN_PVC_NAME="mntrs-csi-e2e-hdfs-dyn"
+DYN_PV_NAME="mntrs-csi-e2e-hdfs-dyn-pv"
+DYN_POD_NAME="mntrs-csi-e2e-hdfs-dyn"
+DYN_POD_NAME_2="mntrs-csi-e2e-hdfs-dyn-2"
+
+# The content of the I/O suite (see csi-e2e-core.sh).
+E2E_PREEXISTING_DESC="FUSE mount shows test directory"
+E2E_PREEXISTING_PATH="test/pre-existing.txt"
+E2E_PREEXISTING_TEXT="hello from csi hdfs e2e"
+E2E_WRITE_TEXT="hello from csi e2e"
+E2E_LS_NEEDLE="test"
+
 # ---------- helpers ----------
-# Failure accounting (issue #738). `fail` is the script's single abort
-# path: it bumps FAIL *before* exiting, so the tally cleanup() prints
-# reflects what actually happened. Before this, FAIL was never
-# incremented and every run -- including failing ones -- reported
-# "0 failed".
-PASS=0
-FAIL=0
-
-log()  { printf '\033[1;34m[%s]\033[0m %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
-fail() { FAIL=$((FAIL + 1)); printf '\033[1;31m[FAIL]\033[0m %s\n' "$*" >&2; exit "${2:-1}"; }
-pass() { printf '\033[1;32m[PASS]\033[0m %s\n' "$*" >&2; }
-
-# shellcheck disable=SC2329  # invoked via trap below
-cleanup() {
-    local exit_code=$?
-    log "cleanup (exit=$exit_code)..."
-    # A failing run aborts before the end-of-script summary, so print the
-    # tally here — otherwise the log says "0 failed" no matter what went
-    # wrong (issue #738).
-    if [[ "${exit_code}" -ne 0 ]]; then
-        log "  summary: ${PASS} passed, ${FAIL} failed"
-    fi
-    # KEEP_ON_FAIL=1: on a non-zero exit, leave everything in place so
-    # the nodeplugin logs / test pod can be inspected. Without this the
-    # CI failure dump (tests/e2e/common/csi-dump-failure.sh) ran against
-    # an already-deleted namespace and captured nothing (issue #738).
-    if [[ "${KEEP_ON_FAIL:-0}" == "1" && "${exit_code}" -ne 0 ]]; then
-        log "  KEEP_ON_FAIL=1: leaving all resources in place for debugging"
-        exit "${exit_code}"
-    fi
-    ${KUBECTL} delete pod "${E2E_POD_NAME}" -n "${E2E_NAMESPACE}" --force --grace-period=0 --ignore-not-found 2>/dev/null || true
-    ${KUBECTL} delete pvc "${E2E_PVC_NAME}" -n "${E2E_NAMESPACE}" --ignore-not-found 2>/dev/null || true
-    ${KUBECTL} delete pv "${E2E_PV_NAME}" --ignore-not-found 2>/dev/null || true
-    # Dynamic provision e2e resources
-    ${KUBECTL} delete pod "mntrs-csi-e2e-hdfs-dyn" -n "${E2E_NAMESPACE}" --force --grace-period=0 --ignore-not-found 2>/dev/null || true
-    ${KUBECTL} delete pod "mntrs-csi-e2e-hdfs-dyn-2" -n "${E2E_NAMESPACE}" --force --grace-period=0 --ignore-not-found 2>/dev/null || true
-    ${KUBECTL} delete pvc "mntrs-csi-e2e-hdfs-dyn" -n "${E2E_NAMESPACE}" --ignore-not-found 2>/dev/null || true
-    ${KUBECTL} delete sc "mntrs-dyn-hdfs-e2e" --ignore-not-found 2>/dev/null || true
-    if [[ "${SKIP_DEPLOY:-0}" != "1" && -n "${DEPLOY_DIR:-}" ]]; then
-        # --wait=false: the namespace teardown runs through the namespace
-        # controller and can stall on a pod that refuses to terminate (a
-        # live FUSE mount is a known cause). The cluster is disposable, so
-        # don't block the script on it.
-        ${KUBECTL} delete -f "${DEPLOY_DIR}/" --ignore-not-found --wait=false 2>/dev/null || true
-        rm -rf "${DEPLOY_DIR}"
-    fi
-    # Do NOT remove the HDFS Pod — it is managed by the caller
-    # (CI workflow or manual setup).
-    exit "$exit_code"
-}
+# The helpers, cleanup() and the whole shared flow live in the common
+# core (issue #740) — one implementation, shared by the three drivers.
+# shellcheck source=tests/e2e/common/csi-e2e-core.sh
+. "${SCRIPT_DIR}/../common/csi-e2e-core.sh"
 trap cleanup EXIT
 
 # ---------- preflight ----------
-log "preflight..."
-command -v kubectl >/dev/null || fail "kubectl not found"
-[[ -f "${KUBECONFIG}" ]] || fail "KUBECONFIG ${KUBECONFIG} not found"
-${KUBECTL} get nodes >/dev/null || fail "cannot reach cluster"
-log "  cluster reachable: $(${KUBECTL} get nodes -o jsonpath='{range .items[*]}{.metadata.name}{" "}{end}')"
+csi_e2e_preflight 0
 
 # Check HDFS Pod
 log "checking HDFS Pod in namespace '${HDFS_NAMESPACE}'..."
@@ -256,18 +227,7 @@ if [[ "${SKIP_BUILD:-0}" == "1" ]]; then
     log "[1/9] skip build (SKIP_BUILD=1), using ${IMAGE}"
 else
     log "[1/9] building mntrs-csi (glibc)..."
-    rustup target add x86_64-unknown-linux-gnu 2>/dev/null || true
-    (cd "${REPO_ROOT}" && cargo build --release --package mntrs-csi --target x86_64-unknown-linux-gnu)
-    cp "${REPO_ROOT}/target/x86_64-unknown-linux-gnu/release/mntrs-csi" "${REPO_ROOT}/docker/csi/mntrs-csi"
-
-    log "  building image ${IMAGE}..."
-    (cd "${REPO_ROOT}/docker/csi" && docker build -t "${IMAGE}" .)
-
-    log "  logging in to ${REGISTRY}..."
-    echo "${REGISTRY_PASS}" | docker login "${REGISTRY}" -u "${REGISTRY_USER}" --password-stdin
-
-    log "  pushing ${IMAGE}..."
-    docker push "${IMAGE}"
+    csi_e2e_build_push_image
 fi
 
 # ---------- 2. deploy csi-mntrs ----------
@@ -275,50 +235,7 @@ if [[ "${SKIP_DEPLOY:-0}" == "1" ]]; then
     log "[2/9] skip deploy (SKIP_DEPLOY=1)"
 else
     log "[2/9] deploying csi-mntrs to ${CSI_NAMESPACE}..."
-
-    DEPLOY_DIR="$(mktemp -d)"
-    SRC="${REPO_ROOT}/csi/deploy/kubernetes/1.20"
-    for f in 00-namespace.yaml 01-csidriver.yaml 02-controller-rbac.yaml \
-             03-controller.yaml 04-nodeplugin-rbac.yaml 05-nodeplugin.yaml \
-             06-storageclass.yaml; do
-        sed "s|image: csi-mntrs:latest|image: ${IMAGE}|" \
-            "${SRC}/${f}" > "${DEPLOY_DIR}/${f}"
-    done
-    # Inject imagePullSecrets into the pod spec of the StatefulSet and
-    # DaemonSet so the apply below lands with the secret already wired up.
-    for f in 03-controller.yaml 05-nodeplugin.yaml; do
-        sed -i "/^      serviceAccountName: csi-/a\\
-      imagePullSecrets:\\
-        - name: reg-e2e" \
-            "${DEPLOY_DIR}/${f}"
-    done
-
-    # Apply 00-namespace.yaml first so the reg-e2e secret we create next
-    # lands in a real namespace. Then create the secret, then apply the
-    # rest of the manifests.
-    log "  creating namespace ${CSI_NAMESPACE}..."
-    ${KUBECTL} apply -f "${DEPLOY_DIR}/00-namespace.yaml"
-
-    log "  creating docker-registry secret reg-e2e in ${CSI_NAMESPACE}..."
-    ${KUBECTL} -n "${CSI_NAMESPACE}" create secret docker-registry reg-e2e \
-        --docker-server="${REGISTRY}" \
-        --docker-username="${REGISTRY_USER}" \
-        --docker-password="${REGISTRY_PASS}" \
-        --docker-email=e2e@example.com \
-        --dry-run=client -o yaml | ${KUBECTL} apply -f -
-
-    ${KUBECTL} apply -f "${DEPLOY_DIR}/"
-
-    log "  waiting for csi-mntrs pods Ready..."
-    for label in app=csi-controller-mntrs app=csi-nodeplugin-mntrs; do
-        for i in $(seq 1 30); do
-            if ${KUBECTL} -n "${CSI_NAMESPACE}" get pod -l "$label" -o name 2>/dev/null | grep . > /dev/null; then
-                break
-            fi
-            sleep 1
-        done
-        ${KUBECTL} -n "${CSI_NAMESPACE}" wait --for=condition=Ready pod -l "$label" --timeout=120s
-    done
+    csi_e2e_deploy_driver
 fi
 
 # ---------- 3. create test data in HDFS ----------
@@ -381,64 +298,13 @@ ${KUBECTL} -n "${E2E_NAMESPACE}" wait --for=condition=Ready pod/"${E2E_POD_NAME}
 
 # ---------- 5. run e2e tests ----------
 log "[5/9] running e2e tests in pod..."
-# PASS / FAIL are initialized with the helpers at the top of the script,
-# so failures in the setup phases are counted as well (issue #738).
-
-assert_in() {
-    local desc="$1" needle="$2" haystack="$3"
-    if echo "${haystack}" | grep -qF "${needle}"; then
-        pass "  ${desc}"
-        PASS=$((PASS+1))
-    else
-        echo "  expected: ${needle}" >&2
-        echo "  actual:   ${haystack}" >&2
-        fail "  ${desc}" 2
-    fi
-}
-
-LS_OUT=$(${KUBECTL} -n "${E2E_NAMESPACE}" exec "${E2E_POD_NAME}" -- ls -la /data)
-assert_in "FUSE mount shows test directory" "test" "${LS_OUT}"
-
-CAT_OUT=$(${KUBECTL} -n "${E2E_NAMESPACE}" exec "${E2E_POD_NAME}" -- cat /data/test/pre-existing.txt)
-assert_in "read pre-existing file" "hello from csi hdfs e2e" "${CAT_OUT}"
-
-${KUBECTL} -n "${E2E_NAMESPACE}" exec "${E2E_POD_NAME}" -- \
-    sh -c "echo 'hello from csi e2e' > /data/_ci_small.txt" >/dev/null
-WRITE_OUT=$(${KUBECTL} -n "${E2E_NAMESPACE}" exec "${E2E_POD_NAME}" -- cat /data/_ci_small.txt)
-assert_in "write + read back small file" "hello from csi e2e" "${WRITE_OUT}"
-
-${KUBECTL} -n "${E2E_NAMESPACE}" exec "${E2E_POD_NAME}" -- \
-    sh -c "echo 'appended' >> /data/_ci_small.txt" >/dev/null
-APPEND_OUT=$(${KUBECTL} -n "${E2E_NAMESPACE}" exec "${E2E_POD_NAME}" -- cat /data/_ci_small.txt)
-assert_in "append works" "appended" "${APPEND_OUT}"
-
-${KUBECTL} -n "${E2E_NAMESPACE}" exec "${E2E_POD_NAME}" -- \
-    sh -c "dd if=/dev/urandom of=/data/_ci_1m.bin bs=1M count=1 2>/dev/null && \
-           dd if=/data/_ci_1m.bin of=/dev/null bs=64K 2>/dev/null && echo OK" >/dev/null
-DD_OUT=$(${KUBECTL} -n "${E2E_NAMESPACE}" exec "${E2E_POD_NAME}" -- \
-    sh -c "dd if=/data/_ci_1m.bin of=/dev/null bs=64K 2>&1 | tail -1")
-assert_in "1M random write+read" "bytes" "${DD_OUT}"
-
-${KUBECTL} -n "${E2E_NAMESPACE}" exec "${E2E_POD_NAME}" -- \
-    sh -c "rm -f /data/_ci_small.txt /data/_ci_1m.bin" >/dev/null
-LS_FINAL=$(${KUBECTL} -n "${E2E_NAMESPACE}" exec "${E2E_POD_NAME}" -- ls -la /data)
-assert_in "cleanup removed test files" "test" "${LS_FINAL}"
-if echo "${LS_FINAL}" | grep -q "_ci_"; then
-    fail "  cleanup left _ci_* files behind" 2
-fi
-pass "  cleanup removed _ci_* files"
+# The suite itself is shared (see csi-e2e-core.sh): the read / write /
+# append / 1 MiB / cleanup checks are the same for every backend.
+csi_e2e_run_static_phase "${E2E_POD_NAME}"
 
 # ---------- 6. dynamic provision e2e ----------
 log "[6/9] dynamic provision e2e (StorageClass.parameters + CreateVolume)..."
-${KUBECTL} -n "${E2E_NAMESPACE}" delete pod "${E2E_POD_NAME}" --force --grace-period=0 --ignore-not-found 2>/dev/null
-${KUBECTL} -n "${E2E_NAMESPACE}" delete pvc "${E2E_PVC_NAME}" --ignore-not-found 2>/dev/null
-${KUBECTL} delete pv "${E2E_PV_NAME}" --ignore-not-found 2>/dev/null
-
-DYN_SC_NAME="mntrs-dyn-hdfs-e2e"
-DYN_PVC_NAME="mntrs-csi-e2e-hdfs-dyn"
-# shellcheck disable=SC2034  # reserved for future use
-DYN_PV_NAME="mntrs-csi-e2e-hdfs-dyn-pv"
-DYN_POD_NAME="mntrs-csi-e2e-hdfs-dyn"
+csi_e2e_delete_static_volume
 
 log "  creating StorageClass ${DYN_SC_NAME} with parameters..."
 cat <<EOF | ${KUBECTL} apply -f -
@@ -454,74 +320,20 @@ parameters:
 EOF
 
 log "  creating PVC ${DYN_PVC_NAME} (no selector -> K8s will dynamic-provision)..."
-cat <<EOF | ${KUBECTL} apply -f -
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata: {name: ${DYN_PVC_NAME}, namespace: ${E2E_NAMESPACE}}
-spec:
-  accessModes: [ReadWriteMany]
-  resources: {requests: {storage: 1Gi}}
-  storageClassName: ${DYN_SC_NAME}
-EOF
+csi_e2e_apply_dynamic_pvc
 
 log "  waiting for dynamic PV creation + binding..."
-for i in $(seq 1 30); do
-    PV_NAME=$(${KUBECTL} -n "${E2E_NAMESPACE}" get pvc "${DYN_PVC_NAME}" -o jsonpath='{.spec.volumeName}' 2>/dev/null)
-    PV_PHASE=$(${KUBECTL} get pv "${PV_NAME}" -o jsonpath='{.status.phase}' 2>/dev/null)
-    if [[ "${PV_PHASE}" == "Bound" ]]; then
-        log "  dynamic PV ${PV_NAME} bound in ${i}s"
-        break
-    fi
-    sleep 2
-done
-[[ "${PV_PHASE}" == "Bound" ]] || fail "dynamic PV never bound (last phase=${PV_PHASE})"
+csi_e2e_wait_for_dynamic_bound
 
 # Verify the dynamically-created PV has the right driver and volumeAttributes
-PV_DRIVER=$(${KUBECTL} get pv "${PV_NAME}" -o jsonpath='{.spec.csi.driver}')
-assert_in "dynamic PV uses csi-mntrs driver" "csi-mntrs" "${PV_DRIVER}"
-PV_HANDLE=$(${KUBECTL} get pv "${PV_NAME}" -o jsonpath='{.spec.csi.volumeHandle}')
-log "  volumeHandle: ${PV_HANDLE}"
-[[ -n "${PV_HANDLE}" ]] || fail "dynamic PV has empty volumeHandle"
+csi_e2e_assert_dynamic_pv_basic
 
 log "  creating test pod ${DYN_POD_NAME}..."
-cat <<EOF | ${KUBECTL} apply -f -
-apiVersion: v1
-kind: Pod
-metadata: {name: ${DYN_POD_NAME}, namespace: ${E2E_NAMESPACE}}
-spec:
-  restartPolicy: Never
-  ${NODE_SELECTOR}
-  containers:
-  - name: test
-    image: busybox:1.37
-    command: ["sh", "-c", "sleep 600"]
-    volumeMounts: [{name: data, mountPath: /data}]
-  volumes:
-  - {name: data, persistentVolumeClaim: {claimName: ${DYN_PVC_NAME}}}
-EOF
-${KUBECTL} -n "${E2E_NAMESPACE}" wait --for=condition=Ready pod/"${DYN_POD_NAME}" --timeout=300s
+csi_e2e_apply_test_pod "${DYN_POD_NAME}" "${DYN_PVC_NAME}"
+csi_e2e_wait_pod_ready "${DYN_POD_NAME}" 300s
 
 # Re-run the same read/write suite against the dynamic volume
-LS_OUT=$(${KUBECTL} -n "${E2E_NAMESPACE}" exec "${DYN_POD_NAME}" -- ls -la /data)
-assert_in "dynamic: FUSE mount shows test directory" "test" "${LS_OUT}"
-CAT_OUT=$(${KUBECTL} -n "${E2E_NAMESPACE}" exec "${DYN_POD_NAME}" -- cat /data/test/pre-existing.txt)
-assert_in "dynamic: read pre-existing file" "hello from csi hdfs e2e" "${CAT_OUT}"
-${KUBECTL} -n "${E2E_NAMESPACE}" exec "${DYN_POD_NAME}" -- \
-    sh -c "echo 'hello from csi e2e' > /data/_ci_small.txt" >/dev/null
-WRITE_OUT=$(${KUBECTL} -n "${E2E_NAMESPACE}" exec "${DYN_POD_NAME}" -- cat /data/_ci_small.txt)
-assert_in "dynamic: write + read back" "hello from csi e2e" "${WRITE_OUT}"
-${KUBECTL} -n "${E2E_NAMESPACE}" exec "${DYN_POD_NAME}" -- \
-    sh -c "echo 'appended' >> /data/_ci_small.txt" >/dev/null
-APPEND_OUT=$(${KUBECTL} -n "${E2E_NAMESPACE}" exec "${DYN_POD_NAME}" -- cat /data/_ci_small.txt)
-assert_in "dynamic: append" "appended" "${APPEND_OUT}"
-${KUBECTL} -n "${E2E_NAMESPACE}" exec "${DYN_POD_NAME}" -- \
-    sh -c "dd if=/dev/urandom of=/data/_ci_1m.bin bs=1M count=1 2>/dev/null && \
-           dd if=/data/_ci_1m.bin of=/dev/null bs=64K 2>/dev/null && echo OK" >/dev/null
-DD_OUT=$(${KUBECTL} -n "${E2E_NAMESPACE}" exec "${DYN_POD_NAME}" -- \
-    sh -c "dd if=/data/_ci_1m.bin of=/dev/null bs=64K 2>&1 | tail -1")
-assert_in "dynamic: 1M random write+read" "bytes" "${DD_OUT}"
-${KUBECTL} -n "${E2E_NAMESPACE}" exec "${DYN_POD_NAME}" -- \
-    sh -c "rm -f /data/_ci_small.txt /data/_ci_1m.bin" >/dev/null
+csi_e2e_run_dynamic_phase_io "${DYN_POD_NAME}"
 
 # ---------- 7. pod rebuild persistence (issue #150) ----------
 # Core CSI guarantee: data persists across pod recreation. Same
@@ -529,69 +341,7 @@ ${KUBECTL} -n "${E2E_NAMESPACE}" exec "${DYN_POD_NAME}" -- \
 # a second time without rebuilding the StorageClass / PV.
 log "[7/9] pod rebuild persistence..."
 
-# 1. Write 1 MiB random data and capture its md5 inside pod 1.
-ORIG_MD5=$(${KUBECTL} -n "${E2E_NAMESPACE}" exec "${DYN_POD_NAME}" -- \
-    sh -c "dd if=/dev/urandom of=/data/_ci_persist.bin bs=1M count=1 2>/dev/null && \
-           md5sum /data/_ci_persist.bin | awk '{print \$1}'")
-[[ -n "${ORIG_MD5}" ]] || fail "could not capture original md5 of /data/_ci_persist.bin"
-log "  original md5 (pod 1): ${ORIG_MD5}"
-
-# 2. Wait for the FUSE writeback queue to flush. Default
-#    --vfs-write-back is 5s, so 10s is a safe upper bound.
-log "  waiting 10s for writeback queue to flush..."
-sleep 10
-
-# 3. Delete the pod (keep PVC + PV).
-${KUBECTL} -n "${E2E_NAMESPACE}" delete pod "${DYN_POD_NAME}" \
-    --force --grace-period=0 --ignore-not-found
-
-# 4. Wait for the pod to fully terminate.
-for i in $(seq 1 30); do
-    POD_PHASE=$(${KUBECTL} -n "${E2E_NAMESPACE}" get pod "${DYN_POD_NAME}" \
-        -o jsonpath='{.status.phase}' 2>/dev/null || echo "")
-    if [[ -z "${POD_PHASE}" || "${POD_PHASE}" == "Succeeded" || "${POD_PHASE}" == "Failed" ]]; then
-        break
-    fi
-    sleep 1
-done
-log "  pod 1 terminated after ${i}s"
-
-# 5. Verify the PVC is still Bound.
-PVC_PHASE=$(${KUBECTL} -n "${E2E_NAMESPACE}" get pvc "${DYN_PVC_NAME}" \
-    -o jsonpath='{.status.phase}')
-[[ "${PVC_PHASE}" == "Bound" ]] || fail "PVC went ${PVC_PHASE} after pod delete (expected Bound)"
-log "  PVC still Bound: ${DYN_PVC_NAME}"
-
-# 6. Create a new pod with the SAME PVC. Different name to
-#    avoid the kubelet's name-reuse race.
-DYN_POD_NAME_2="mntrs-csi-e2e-hdfs-dyn-2"
-${KUBECTL} -n "${E2E_NAMESPACE}" wait --for=condition=Ready pod/"${DYN_POD_NAME}" --timeout=300s >/dev/null 2>&1 || true
-cat <<EOF | ${KUBECTL} apply -f -
-apiVersion: v1
-kind: Pod
-metadata: {name: ${DYN_POD_NAME_2}, namespace: ${E2E_NAMESPACE}}
-spec:
-  restartPolicy: Never
-  ${NODE_SELECTOR}
-  containers:
-  - name: test
-    image: busybox:1.37
-    command: ["sh", "-c", "sleep 600"]
-    volumeMounts: [{name: data, mountPath: /data}]
-  volumes:
-  - {name: data, persistentVolumeClaim: {claimName: ${DYN_PVC_NAME}}}
-EOF
-${KUBECTL} -n "${E2E_NAMESPACE}" wait --for=condition=Ready pod/"${DYN_POD_NAME_2}" --timeout=300s \
-    || fail "rebuild pod never became Ready"
-
-# 7. Read the file back from pod 2 and verify md5 matches.
-NEW_MD5=$(${KUBECTL} -n "${E2E_NAMESPACE}" exec "${DYN_POD_NAME_2}" -- \
-    md5sum /data/_ci_persist.bin | awk '{print $1}')
-log "  new md5 (pod 2): ${NEW_MD5}"
-[[ "${NEW_MD5}" == "${ORIG_MD5}" ]] || \
-    fail "md5 mismatch after pod rebuild: ${ORIG_MD5} != ${NEW_MD5} (data NOT persisted across pod recreation)"
-
-pass "  data persisted across pod rebuild (md5 match)"
+csi_e2e_run_rebuild_phase
 
 # ---------- 8. volume expansion assertion ----------
 # The driver implements neither ControllerExpandVolume nor
@@ -614,7 +364,6 @@ pass "  data persisted across pod rebuild (md5 match)"
 # list the driver hands to the sidecars) and the cluster-side steady
 # state.
 log "[8/9] volume expansion assertion (the driver implements no expansion)..."
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../common/csi-expansion-assert.sh"
 
 # The driver's own answer: the capability list it hands to the
 # sidecars must not contain an expansion capability. This is the
@@ -622,17 +371,9 @@ log "[8/9] volume expansion assertion (the driver implements no expansion)..."
 # object". The log line it reads is generated from the very list the
 # RPC returns, and the unit tests in csi/mntrs-csi/src/main.rs pin
 # the names.
-if ! csi_assert_no_expand_capability "${CSI_NAMESPACE}"; then
-    fail "  the driver advertises volume expansion" 2
-fi
-pass "  the driver does not advertise expansion"
-PASS=$((PASS+1))
+csi_e2e_assert_no_expansion_capability
 
-if ! csi_assert_provisioned_size "${E2E_NAMESPACE}" "${DYN_PVC_NAME}"; then
-    fail "  the volume is not the size it was provisioned with" 2
-fi
-pass "  the volume is exactly the size it was provisioned with"
-PASS=$((PASS+1))
+csi_e2e_assert_provisioned_size
 
 # ---------- 9. summary ----------
 # `fail` aborts on the first failure, so reaching this point means every
