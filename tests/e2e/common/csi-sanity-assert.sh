@@ -66,9 +66,10 @@ _csi_sanity_log() {
 # way no I/O assertion would notice.
 #
 # The node-side RPCs are limited to the two that mount nothing:
-# NodeStageVolume / NodePublishVolume mount inside the nodeplugin's
-# container, while the suite runs on the runner — a different mount
-# namespace — so they cannot be exercised from here.
+# NodeGetCapabilities and NodeGetInfo. NodeStageVolume /
+# NodePublishVolume mount inside the nodeplugin's container, while
+# the suite runs on the runner — a different mount namespace — so
+# they cannot be exercised from here.
 #
 # The identity RPCs come along for free on the same socket and pin
 # what the sidecars read at registration time.
@@ -96,9 +97,11 @@ CSI_SANITY_FOCUS='ControllerGetCapabilities|CreateVolume|DeleteVolume|NodeGetCap
 # version the CI workflow pins.
 CSI_SANITY_SKIP='CreateVolume.*should fail when no name is provided|CreateVolume.*should fail when no volume capabilities are provided|CreateVolume.*should fail when requesting to create a volume with already existing name and different capacity|DeleteVolume.*should fail when no volume id is provided'
 
-# The number of specs the focused set contains (12 pass, 10 skip on
-# csi-test v5.6.0). The phase asserts that the suite really ran that
-# many — a focus regex that matches nothing would otherwise be a
+# The number of specs the focused set contains on csi-test v5.6.0: 22
+# in total — 12 that pass, 6 the suite skips itself (the capability-
+# gated source-snapshot / source-volume / attribute-class specs) and
+# 4 the list above skips. The phase asserts that the suite really ran
+# that many — a focus regex that matches nothing would otherwise be a
 # silent, green no-op.
 CSI_SANITY_MIN_SPECS=10
 
@@ -111,10 +114,10 @@ CSI_SANITY_EXPECTED_RPCS='ControllerGetCapabilities CreateVolume DeleteVolume No
 
 # Quote a value as a YAML double-quoted scalar.
 #
-# The values are URLs, regions and credentials — and one of them can
-# be "true" or "false", which an unquoted YAML scalar reads as a
-# boolean. The suite decodes the file into a map[string]string and
-# refuses to load a boolean there, so every value is quoted.
+# The suite decodes the parameters file into a map[string]string, so
+# an unquoted "true" / "false" would fail to load (YAML reads it as a
+# boolean) and an unquoted URL with a colon would not be a plain
+# string either. Every value is quoted.
 _csi_sanity_yaml_quote() {
     local v="$1"
     v="${v//\\/\\\\}"   # backslash
