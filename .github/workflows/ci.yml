@@ -159,15 +159,14 @@ jobs:
       #     runs those.
       #   * `issue_583_write_ab` — a timing guard; it needs a release
       #     build to be meaningful. It runs in the release step below.
-      #   * `write_wait_microbench` — still red, and *not* fixable by
-      #     serializing it: with `--test-threads=1` it still fails
-      #     `write_wait_long_defers_upload` about one run in four
-      #     (measured 1 failure in 4 serial release runs). The root
-      #     cause is the process-static `writeback::PENDING_COUNT`
-      #     that a previous test's writeback worker keeps touching
-      #     after its own test ended — the per-FS counter fix is
-      #     tracked in #680. Until that lands, running the target
-      #     here would make CI red at random.
+      #
+      # `write_wait_microbench` used to be on the exclusion list and
+      # is back in it now: it failed `write_wait_long_defers_upload`
+      # about one run in four because `writeback::PENDING_COUNT` was a
+      # process-static counter, so a previous test's writeback worker
+      # kept touching it after its own test had ended. #680 made the
+      # counter per-FS; the target is green now (12/12 local runs,
+      # release and debug alike).
       #
       # `issue_670_off_mode` is in this list too; it also has its own
       # step above (added for #670), so it runs twice. That is cheap
@@ -205,7 +204,7 @@ jobs:
       # the job did wedge.
       #
       # The loop keeps going after a failure so one red target does
-      # not hide the state of the other 23 — that was `--no-fail-fast`'s
+      # not hide the state of the other 24 — that was `--no-fail-fast`'s
       # intent, and this keeps it.
       - name: Test (integration targets)
         if: matrix.task == 'test'
@@ -231,6 +230,7 @@ jobs:
             symlinks_index_test
             vfs_test
             write_hang_repro
+            write_wait_microbench
             writeback_integration_test
             xattr_macfuse_cap_test
             xattr_metadata_test
