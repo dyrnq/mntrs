@@ -81,7 +81,7 @@ impl Harness {
         let cache_dir = scratch_dir(label);
 
         // Use a tiny write-back delay so tests run fast.
-        let (tx, handle) = rt.block_on(async {
+        let (tx, handle, _pending) = rt.block_on(async {
             writeback::spawn(
                 op.clone(),
                 inodes.clone(),
@@ -568,7 +568,7 @@ fn dirty_sidecar_lingers_with_no_surface_on_upload_failure() {
     let writeback_pending: Arc<dashmap::DashMap<String, u64>> = Arc::new(dashmap::DashMap::new());
     let cache_dir = scratch_dir("dirty-no-surface");
 
-    let (tx, handle) = rt.block_on(async {
+    let (tx, handle, _pending) = rt.block_on(async {
         writeback::spawn(
             failing_op.clone(),
             inodes.clone(),

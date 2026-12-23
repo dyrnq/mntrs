@@ -1507,8 +1507,9 @@ fn drain_timeout() -> std::time::Duration {
 /// Wait for in-flight writeback uploads to complete (or `timeout` to
 /// elapse) before unmounting. Issue #139.
 ///
-/// Polls `pending_writebacks()` (the process-global counter of queued
-/// + uploading tasks) until it reaches 0. Uses `tokio::time::sleep` so
+/// Polls `pending_writebacks()` (the process-wide total of queued
+/// + uploading tasks — the sum over the live writeback workers,
+/// issue #680) until it reaches 0. Uses `tokio::time::sleep` so
 /// the tonic gRPC handler yields between polls — it does NOT block the
 /// runtime worker thread. On timeout, returns so the caller proceeds
 /// to unmount; the `.dirty` sidecar recovery path is unchanged, this

@@ -801,6 +801,15 @@ pub struct MntrsFs {
     pub(crate) cache_poll_interval: Duration,
     pub(crate) disk_total_size: u64,
     writeback_sender: std::sync::OnceLock<writeback::Sender>,
+    /// Issue #680: this filesystem's own in-flight writeback
+    /// counter. The worker increments it when it picks a task up
+    /// and decrements it when the task lands. It used to be a
+    /// process-static counter shared by every worker in the
+    /// process — which meant a test saw its siblings' tasks and a
+    /// daemon with two mounts showed one mount's backlog on the
+    /// other. `writeback::pending_count()` is still the
+    /// process-wide sum; this is the per-filesystem number.
+    writeback_pending_counter: std::sync::OnceLock<writeback::PendingCounter>,
     /// Plan #64 step 7: per-mount config for the S3 concurrent
     /// deleter. `Some(_)` only when (a) the backend is S3 and (b)
     /// the deleter is enabled (S3 default since issue #568
@@ -2028,6 +2037,13 @@ impl MntrsFs {
         let wb_handle = crate::io::sync::IoSync::get()
             .map(|s| s.handle())
             .unwrap_or_else(|| crate::rt().handle().clone());
+        // Issue #680: the counter this worker's tasks are counted
+        // in. Kept on the filesystem so callers can ask for *this*
+        // mount's backlog instead of the process-wide sum.
+        let pending_counter = crate::writeback::PendingCounter::new();
+        self.writeback_pending_counter
+            .set(pending_counter.clone())
+            .ok();
         let (tx, _handle) = crate::writeback::spawn_with_off_mode_buffers(
             op,
             inodes,
@@ -2042,6 +2058,8 @@ impl MntrsFs {
             self.off_mode_buffers.clone(),
             delay,
             wb_handle,
+            // Issue #680: this filesystem's own pending counter.
+            pending_counter.clone(),
         );
         self.writeback_sender.set(tx).ok();
 
@@ -10049,6 +10067,9 @@ pub fn new_test_fs_with_mode(
         handle_caching: std::time::Duration::from_secs(0),
         disk_total_size: 0,
         writeback_sender: std::sync::OnceLock::new(),
+        // Issue #680: filled in by `common_init_wb` when the
+        // writeback worker is spawned.
+        writeback_pending_counter: std::sync::OnceLock::new(),
         // Plan #64 step 7: tests don't exercise the batched
         // deleter (no S3 backend in tests). Leave None / empty;
         // the gating helpers in step 8 fall back to opendal
@@ -10204,6 +10225,22 @@ impl MntrsFs {
     #[doc(hidden)]
     pub fn __writeback_pending_len_for_test(&self) -> usize {
         self.writeback_pending.len()
+    }
+
+    /// Number of writeback tasks **this filesystem** currently has
+    /// in flight (queued or uploading).
+    ///
+    /// Issue #680: the counter used to be process-global, so this
+    /// number was the sum over every mount in the process (and, in
+    /// tests, over every sibling test's worker). Each writeback
+    /// worker now owns its counter and this accessor reports the
+    /// one belonging to this mount. The process-wide sum is still
+    /// available as `writeback::pending_count()`.
+    pub fn writeback_pending_count(&self) -> usize {
+        self.writeback_pending_counter
+            .get()
+            .map(|counter| counter.get())
+            .unwrap_or(0)
     }
 
     /// Issue #592 (`--vfs-refresh`) test: override
