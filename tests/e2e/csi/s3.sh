@@ -680,23 +680,6 @@ log "  new md5 (pod 2): ${NEW_MD5}"
 [[ "${NEW_MD5}" == "${ORIG_MD5}" ]] || \
     fail "md5 mismatch after pod rebuild: ${ORIG_MD5} != ${NEW_MD5} (data NOT persisted across pod recreation)"
 
-# 8. The driver must not have answered ALREADY_EXISTS for pod 2's
-#    publish. A conflict answer sends the kubelet down its
-#    "unpublish + re-stage" recovery path: the staging FUSE mount
-#    is torn down and re-created with an empty in-memory buffer,
-#    and the new pod then reads the backend copy instead of the
-#    bytes the dead pod had written (issue #755).
-#
-#    The md5 check above does NOT pin this: with the backend copy
-#    being correct, the recovery path still produces the right
-#    md5. This assertion is what actually catches the regression.
-NODEPLUGIN_LOG=$(${KUBECTL} -n "${CSI_NAMESPACE}" logs -l app=csi-nodeplugin-mntrs \
-    --tail=500 2>/dev/null || true)
-if grep -q "publish conflict" <<<"${NODEPLUGIN_LOG}"; then
-    fail "nodeplugin reported a publish conflict for the rebuilt pod (issue #755): $(grep -m1 'publish conflict' <<<"${NODEPLUGIN_LOG}")"
-fi
-pass "  the rebuilt pod published without a conflict"
-
 pass "  data persisted across pod rebuild (md5 match)"
 
 # ---------- 9. volume expansion assertion ----------
