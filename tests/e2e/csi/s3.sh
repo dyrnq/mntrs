@@ -430,7 +430,7 @@ csi_e2e_run_rebuild_phase
 # nothing about the driver: even if the driver started advertising
 # EXPAND_VOLUME tomorrow, that check would have stayed green. The
 # size comparison below is about the driver.
-log "[9/10] volume expansion assertion (the driver implements no expansion)..."
+log "[9/11] volume expansion assertion (the driver implements no expansion)..."
 csi_e2e_assert_no_expansion_capability
 
 # The StorageClass is part of the same story, but it is a *user*
@@ -443,10 +443,20 @@ log "  StorageClass ${DYN_SC_NAME}.allowVolumeExpansion = ${ALLOW_EXPAND:-<unset
 
 csi_e2e_assert_size_unchanged_after_resize
 
-# ---------- 10. summary ----------
+# ---------- 10. CSI protocol conformance (issue #739) ----------
+# The e2e assertions above all look at the data path. This phase runs
+# the reference conformance suite — csi-sanity, somebody else's
+# implementation of the CSI spec's expectations — against the driver
+# that is serving this job's volumes, so the Controller RPCs a
+# StorageClass depends on are checked at the protocol level against
+# S3 as well.
+log "[10/11] CSI protocol conformance (csi-sanity)..."
+csi_e2e_run_sanity_phase
+
+# ---------- 11. summary ----------
 # `fail` aborts on the first failure, so reaching this point means every
 # check passed. The tally is printed here on the success path and by
 # cleanup() on the failure path (a failing run never reaches this line).
-log "[10/10] e2e done: ${PASS} passed, ${FAIL} failed"
+log "[11/11] e2e done: ${PASS} passed, ${FAIL} failed"
 [[ "${FAIL}" -eq 0 ]] || exit 2
 exit 0

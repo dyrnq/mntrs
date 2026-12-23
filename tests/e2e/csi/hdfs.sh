@@ -224,22 +224,22 @@ log "  HDFS ready ($(${KUBECTL} -n "${HDFS_NAMESPACE}" exec hdfs -- su - hdfs -c
 
 # ---------- 1. build & push image ----------
 if [[ "${SKIP_BUILD:-0}" == "1" ]]; then
-    log "[1/9] skip build (SKIP_BUILD=1), using ${IMAGE}"
+    log "[1/10] skip build (SKIP_BUILD=1), using ${IMAGE}"
 else
-    log "[1/9] building mntrs-csi (glibc)..."
+    log "[1/10] building mntrs-csi (glibc)..."
     csi_e2e_build_push_image
 fi
 
 # ---------- 2. deploy csi-mntrs ----------
 if [[ "${SKIP_DEPLOY:-0}" == "1" ]]; then
-    log "[2/9] skip deploy (SKIP_DEPLOY=1)"
+    log "[2/10] skip deploy (SKIP_DEPLOY=1)"
 else
-    log "[2/9] deploying csi-mntrs to ${CSI_NAMESPACE}..."
+    log "[2/10] deploying csi-mntrs to ${CSI_NAMESPACE}..."
     csi_e2e_deploy_driver
 fi
 
 # ---------- 3. create test data in HDFS ----------
-log "[3/9] creating test data in HDFS..."
+log "[3/10] creating test data in HDFS..."
 # The HDFS Pod boots with drwxr-xr-x on / (owner hdfs:supergroup).
 # With simple auth, opendal authenticates as the OS user (root inside its
 # container), so it can't write to / without this chmod. See
@@ -253,7 +253,7 @@ ${KUBECTL} -n "${HDFS_NAMESPACE}" exec hdfs -- su - hdfs -c "/opt/hadoop/bin/hdf
 log "  test data ready"
 
 # ---------- 4. create PV + PVC + test pod ----------
-log "[4/9] creating PV + PVC + test pod..."
+log "[4/10] creating PV + PVC + test pod..."
 
 cat <<EOF | ${KUBECTL} apply -f -
 apiVersion: v1
@@ -297,13 +297,13 @@ log "  waiting for test pod Ready..."
 ${KUBECTL} -n "${E2E_NAMESPACE}" wait --for=condition=Ready pod/"${E2E_POD_NAME}" --timeout=120s
 
 # ---------- 5. run e2e tests ----------
-log "[5/9] running e2e tests in pod..."
+log "[5/10] running e2e tests in pod..."
 # The suite itself is shared (see csi-e2e-core.sh): the read / write /
 # append / 1 MiB / cleanup checks are the same for every backend.
 csi_e2e_run_static_phase "${E2E_POD_NAME}"
 
 # ---------- 6. dynamic provision e2e ----------
-log "[6/9] dynamic provision e2e (StorageClass.parameters + CreateVolume)..."
+log "[6/10] dynamic provision e2e (StorageClass.parameters + CreateVolume)..."
 csi_e2e_delete_static_volume
 
 log "  creating StorageClass ${DYN_SC_NAME} with parameters..."
@@ -339,7 +339,7 @@ csi_e2e_run_dynamic_phase_io "${DYN_POD_NAME}"
 # Core CSI guarantee: data persists across pod recreation. Same
 # PVC, different pod. Exercises the full mntrs-csi publish path
 # a second time without rebuilding the StorageClass / PV.
-log "[7/9] pod rebuild persistence..."
+log "[7/10] pod rebuild persistence..."
 
 csi_e2e_run_rebuild_phase
 
@@ -363,7 +363,7 @@ csi_e2e_run_rebuild_phase
 # What is checked here is the driver-side answer (the capability
 # list the driver hands to the sidecars) and the cluster-side steady
 # state.
-log "[8/9] volume expansion assertion (the driver implements no expansion)..."
+log "[8/10] volume expansion assertion (the driver implements no expansion)..."
 
 # The driver's own answer: the capability list it hands to the
 # sidecars must not contain an expansion capability. This is the
@@ -375,10 +375,20 @@ csi_e2e_assert_no_expansion_capability
 
 csi_e2e_assert_provisioned_size
 
-# ---------- 9. summary ----------
+# ---------- 9. CSI protocol conformance (issue #739) ----------
+# The e2e assertions above all look at the data path. This phase runs
+# the reference conformance suite — csi-sanity, somebody else's
+# implementation of the CSI spec's expectations — against the driver
+# that is serving this job's volumes, so the Controller RPCs a
+# StorageClass depends on are checked at the protocol level against
+# HDFS as well.
+log "[9/10] CSI protocol conformance (csi-sanity)..."
+csi_e2e_run_sanity_phase
+
+# ---------- 10. summary ----------
 # `fail` aborts on the first failure, so reaching this point means every
 # check passed. The tally is printed here on the success path and by
 # cleanup() on the failure path (a failing run never reaches this line).
-log "[9/9] e2e done: ${PASS} passed, ${FAIL} failed"
+log "[10/10] e2e done: ${PASS} passed, ${FAIL} failed"
 [[ "${FAIL}" -eq 0 ]] || exit 2
 exit 0

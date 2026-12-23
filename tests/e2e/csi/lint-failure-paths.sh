@@ -223,6 +223,16 @@ check_script() {
     else
         ok "${name}: no dead FAIL tail guard"
     fi
+
+    # I18 — every driver must run the CSI protocol conformance phase
+    # (issue #739). Without it the backend's job only ever checks the
+    # data path: the Controller RPCs that dynamic provisioning depends
+    # on are never asserted against the real backend.
+    if grep -q 'csi_e2e_run_sanity_phase' "${f}"; then
+        ok "${name}: runs the csi-sanity conformance phase"
+    else
+        err "${name}: does not run the csi-sanity conformance phase"
+    fi
 }
 
 for f in "${SCRIPTS[@]}"; do
@@ -314,6 +324,109 @@ for f in "${SCRIPTS[@]}"; do
         err "${name}: the dynamic pod is '${dyn_pod}', but the dump looks for '${static_pod}-dyn'"
     fi
 done
+
+# --- the CSI protocol conformance phase (issue #739, item B) ---
+#
+# The csi-sanity suite is the only protocol-level check the three
+# backend jobs have: the shell e2e drivers assert the data path, not
+# the RPC responses. The invariants below pin the four things that
+# could silently turn that phase into a no-op:
+#
+#   * the focus list must cover the Controller RPCs the issue asks
+#     for, and must leave out the node-side mount RPCs (those mount
+#     inside the nodeplugin's container, while the suite runs on the
+#     runner — a different mount namespace);
+#   * every skipped spec must be scoped to its RPC, so a skip cannot
+#     take out a node-side spec that happens to have the same wording;
+#   * the phase must be non-vacuous: a focus regex that matches
+#     nothing still exits 0, so the suite's own report has to be read;
+#   * every backend job must install the suite and export the binary,
+#     so the phase cannot silently vanish from one backend.
+
+SANITY_HELPER="${REPO_ROOT}/tests/e2e/common/csi-sanity-assert.sh"
+
+if [[ ! -f "${SANITY_HELPER}" ]]; then
+    err "csi-sanity-assert.sh: missing (${SANITY_HELPER})"
+else
+    # I17 — the helper must parse.
+    if bash -n "${SANITY_HELPER}" 2>/dev/null; then
+        ok "csi-sanity-assert.sh: syntax ok"
+    else
+        err "csi-sanity-assert.sh: bash -n failed"
+        bash -n "${SANITY_HELPER}" 2>&1 || true
+    fi
+
+    focus_line="$(grep -m1 -E '^CSI_SANITY_FOCUS=' "${SANITY_HELPER}" || true)"
+    skip_line="$(grep -m1 -E '^CSI_SANITY_SKIP=' "${SANITY_HELPER}" || true)"
+
+    # I19 — the focus list must cover the RPCs the issue asks for.
+    for rpc in ControllerGetCapabilities CreateVolume DeleteVolume NodeGetCapabilities NodeGetInfo; do
+        if [[ "${focus_line}" == *"${rpc}"* ]]; then
+            ok "csi-sanity-assert.sh: the focus list covers ${rpc}"
+        else
+            err "csi-sanity-assert.sh: the focus list does not cover ${rpc}"
+        fi
+    done
+
+    # I20 — the node-side mount RPCs must stay out of the focus list.
+    for rpc in NodeStageVolume NodePublishVolume NodeUnstageVolume NodeUnpublishVolume; do
+        if [[ "${focus_line}" == *"${rpc}"* ]]; then
+            err "csi-sanity-assert.sh: the focus list includes ${rpc} — it mounts inside the nodeplugin's container, not on the runner"
+        else
+            ok "csi-sanity-assert.sh: the focus list leaves ${rpc} out"
+        fi
+    done
+
+    # I21 — every skipped spec must be scoped to its RPC.
+    if [[ -z "${skip_line}" ]]; then
+        err "csi-sanity-assert.sh: no skip list — the known gaps would fail the job"
+    else
+        skip_value="${skip_line#CSI_SANITY_SKIP=}"
+        skip_value="${skip_value%\'}"
+        skip_value="${skip_value#\'}"
+        unscoped=""
+        IFS='|' read -r -a skip_parts <<<"${skip_value}"
+        for part in "${skip_parts[@]}"; do
+            [[ "${part}" =~ ^[A-Z][A-Za-z]+ ]] || unscoped="${unscoped} ${part}"
+        done
+        if [[ -n "${unscoped}" ]]; then
+            err "csi-sanity-assert.sh: unscoped skip alternative(s):${unscoped} — they would skip the node-side specs with the same wording too"
+        else
+            ok "csi-sanity-assert.sh: every skipped spec is scoped to its RPC"
+        fi
+    fi
+
+    # I22 — the phase must check the suite's own report. A focus regex
+    # that matches nothing (a renamed spec, a typo) still exits 0 —
+    # the same false-green shape issue #738 was about, one level down.
+    if grep -q 'ginkgo.junit-report' "${SANITY_HELPER}" \
+        && grep -q 'CSI_SANITY_MIN_SPECS' "${SANITY_HELPER}" \
+        && grep -q 'CSI_SANITY_EXPECTED_RPCS' "${SANITY_HELPER}"; then
+        ok "csi-sanity-assert.sh: the phase checks the suite's own report"
+    else
+        err "csi-sanity-assert.sh: the phase does not check the suite's report — a focus regex that matches nothing would still pass"
+    fi
+fi
+
+# I23 — every backend job must install the suite and export the binary.
+backend_jobs="$(grep -cE '^  csi-e2e-[a-z0-9-]+:$' "${E2E_YML}" || true)"
+install_steps="$(grep -c 'name: Install csi-sanity' "${E2E_YML}" || true)"
+export_steps="$(grep -c 'echo "CSI_SANITY_BIN=' "${E2E_YML}" || true)"
+if [[ "${backend_jobs}" -gt 0 && "${install_steps}" -eq "${backend_jobs}" && "${export_steps}" -eq "${backend_jobs}" ]]; then
+    ok "csi-e2e.yml: every backend job installs csi-sanity and exports CSI_SANITY_BIN"
+else
+    err "csi-e2e.yml: ${install_steps} install / ${export_steps} export step(s) for ${backend_jobs} backend job(s)"
+fi
+
+# I24 — the version the workflow installs has to be the version the
+# skip list describes: the two describe the same spec set, and a bump
+# on one side alone would silently change what the phase runs.
+suite_version="$(grep -oE 'csi-sanity@v[0-9]+\.[0-9]+\.[0-9]+' "${E2E_YML}" | head -1 | sed 's/^csi-sanity@//')"
+if [[ -n "${suite_version}" && -f "${SANITY_HELPER}" ]] && grep -q "${suite_version}" "${SANITY_HELPER}"; then
+    ok "csi-e2e.yml: the suite version (${suite_version}) is the one the skip list describes"
+else
+    err "csi-e2e.yml: the suite version (${suite_version:-unknown}) is not the one tests/e2e/common/csi-sanity-assert.sh describes"
+fi
 
 printf '=== %d error(s) ===\n' "${ERRORS}"
 [[ "${ERRORS}" -eq 0 ]] || exit 1

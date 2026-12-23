@@ -87,6 +87,12 @@ __CSI_E2E_CORE_LOADED=1
 # shellcheck source=tests/e2e/common/csi-expansion-assert.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/csi-expansion-assert.sh"
 
+# The csi-sanity phase lives next to this file too: which RPCs it
+# covers and which specs it skips is the same for every backend
+# (issue #739 put the protocol conformance run in a common/ helper).
+# shellcheck source=tests/e2e/common/csi-sanity-assert.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)/csi-sanity-assert.sh"
+
 # ---------- counters ----------
 # Failure accounting (issue #738). `fail` is the script's single abort
 # path: it bumps FAIL *before* exiting, so the tally cleanup() prints
@@ -708,4 +714,57 @@ csi_e2e_assert_provisioned_size() {
         fail "  the volume is not the size it was provisioned with" 2
     fi
     pass "  the volume is exactly the size it was provisioned with"
+}
+
+# ---------- the CSI protocol conformance phase (issue #739) ----------
+# Run the csi-sanity suite against the driver that is serving this
+# job's volumes.
+#
+# The suite is somebody else's implementation of the CSI spec's
+# expectations; the e2e drivers' own assertions only ever looked at
+# the data path. Which RPCs are covered, which specs are skipped and
+# why — all of that lives in tests/e2e/common/csi-sanity-assert.sh.
+csi_e2e_run_sanity_phase() {
+    local socket workdir params rc
+
+    if [[ -z "${CSI_SANITY_BIN:-}" ]]; then
+        log "  CSI_SANITY_BIN is not set — skipping the csi-sanity phase"
+        log "  (CI installs csi-sanity in .github/workflows/csi-e2e.yml; a local run without the binary cannot run the suite)"
+        return 0
+    fi
+    if [[ ! -x "${CSI_SANITY_BIN}" ]]; then
+        fail "  CSI_SANITY_BIN=${CSI_SANITY_BIN} is not an executable file" 2
+    fi
+
+    if ! socket="$(csi_sanity_find_socket)"; then
+        fail "  the nodeplugin's socket was not found — the driver is not serving" 2
+    fi
+    log "  csi-sanity endpoint: unix://${socket}"
+
+    # A fresh workdir: the suite creates the mount and the staging
+    # directory itself and fails when they already exist.
+    workdir="$(mktemp -d "${TMPDIR:-/tmp}/csi-sanity-XXXXXX")"
+    # mktemp creates it 0700, but the suite runs as root (the
+    # nodeplugin's socket is only dialable by root) and writes the
+    # JUnit report into it — root can write into a 0700 directory, but
+    # then *this* shell could not read the report back out of it.
+    chmod 0755 "${workdir}"
+
+    params="${workdir}/params.yaml"
+    if ! csi_sanity_write_params "${params}" "${DYN_PV_NAME}"; then
+        fail "  could not build the csi-sanity parameters from PV ${DYN_PV_NAME}" 2
+    fi
+    # The parameters are not logged: they are the PV's own attributes
+    # and they carry its credentials. A CI transcript is not the place
+    # for a secret — the file itself keeps them.
+
+    rc=0
+    csi_sanity_run "unix://${socket}" "${params}" "${workdir}" || rc=$?
+    if [[ "${rc}" -ne 0 ]]; then
+        fail "  csi-sanity failed (exit ${rc})" 2
+    fi
+    if ! csi_sanity_assert_report "${workdir}/report.xml"; then
+        fail "  csi-sanity did not cover the RPCs it claims to" 2
+    fi
+    pass "  csi-sanity passed (focus: ${CSI_SANITY_FOCUS})"
 }
