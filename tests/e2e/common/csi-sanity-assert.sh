@@ -25,6 +25,11 @@
 #
 #   /var/lib/kubelet/plugins/csi-mntrs/csi.sock
 #
+# On a k3s runner that path leads into /var/lib/rancher/k3s/agent,
+# which k3s creates root-only: the e2e script runs as an
+# unprivileged user, so the lookup and the dial both run as root
+# (see csi_sanity_as_root).
+#
 # The driver registers the Identity, the Controller *and* the Node
 # service on that one socket, so the Controller RPCs are reachable
 # there too.
@@ -181,32 +186,114 @@ csi_sanity_write_params() {
 
 # ---------- the suite ----------
 
+# Run a command as root.
+#
+# The nodeplugin's socket is created by the driver, which runs as root
+# in the container, and it lives under the kubelet's plugin directory.
+# On a k3s runner that directory is reached through
+# /var/lib/rancher/k3s/agent/kubelet, which k3s creates root-only —
+# so an unprivileged user cannot even *stat* the socket, let alone
+# dial it. Everything that touches the socket therefore runs as root.
+#
+# Prints nothing; returns the command's own exit code. When there is
+# no root to escalate to (no sudo, and we are not root ourselves), the
+# command is run as the current user — which is the right thing for a
+# local run where the driver was started by hand.
+csi_sanity_as_root() {
+    if [[ "$(id -u)" == "0" ]]; then
+        "$@"
+        return $?
+    fi
+    if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+        sudo -n "$@"
+        return $?
+    fi
+    # No passwordless sudo on this host: run as ourselves. Where the
+    # kubelet's plugin directory is readable by this user that works
+    # fine; where it is not, the lookup reports "not found" and the
+    # phase says so.
+    "$@"
+}
+
+# Derive the host path of the nodeplugin's socket from the DaemonSet.
+#
+# The deployment mounts the kubelet's plugin directory into the
+# container as /plugin and the driver serves its socket there
+# (csi/deploy/kubernetes/1.20/05-nodeplugin.yaml). The host path of
+# that directory is what the runner has to dial, and it is written
+# down in the DaemonSet's volume spec — asking the cluster beats
+# guessing the layout of the runner's kubelet.
+#
+# Prints the socket path; returns 1 when the DaemonSet does not say.
+csi_sanity_socket_from_daemonset() {
+    local ds hostpath
+    ds="${CSI_SANITY_DAEMONSET:-csi-nodeplugin-mntrs}"
+
+    hostpath="$(${KUBECTL:-kubectl} get ds "${ds}" -n "${CSI_NAMESPACE:-csi-mntrs}" \
+        -o jsonpath='{.spec.template.spec.volumes[?(@.name=="plugin-dir")].hostPath.path}' \
+        2>/dev/null)" || return 1
+
+    [[ -n "${hostpath}" ]] || return 1
+    printf '%s/csi.sock' "${hostpath%/}"
+}
+
 # Find the nodeplugin's socket on this host.
 #
-# The path is the one the deployment mounts as a hostPath
-# (csi/deploy/kubernetes/1.20/05-nodeplugin.yaml). The lookup falls
-# back to a search under the kubelet's plugin directory, so a runner
-# with a different kubelet root still finds it.
+# The candidates, in order:
+#
+#   1. $CSI_SANITY_SOCKET — an explicit override.
+#   2. the host path the DaemonSet mounts the plugin directory at.
+#   3. the kubelet's default plugin directory.
+#   4. a search under the kubelet's plugin directories.
+#
+# The search runs as root (see csi_sanity_as_root): on k3s the
+# kubelet's plugin directory is not traversable by the user the e2e
+# script runs as, and a lookup that cannot stat the path reports "not
+# found" for a socket that is right there.
 #
 # Prints the socket path; returns 1 when there is none.
 csi_sanity_find_socket() {
-    local socket="${CSI_SANITY_SOCKET:-/var/lib/kubelet/plugins/csi-mntrs/csi.sock}"
-    local dir found
+    local socket dir found
 
-    if [[ -S "${socket}" ]]; then
-        printf '%s' "${socket}"
-        return 0
-    fi
+    for socket in "${CSI_SANITY_SOCKET:-}" \
+                  "$(csi_sanity_socket_from_daemonset 2>/dev/null || true)" \
+                  "/var/lib/kubelet/plugins/csi-mntrs/csi.sock"; do
+        [[ -n "${socket}" ]] || continue
+        if csi_sanity_as_root test -S "${socket}" 2>/dev/null; then
+            printf '%s' "${socket}"
+            return 0
+        fi
+    done
 
     for dir in /var/lib/kubelet/plugins /var/lib/rancher/k3s/agent/kubelet/plugins; do
-        [[ -d "${dir}" ]] || continue
-        found="$(find "${dir}" -maxdepth 3 -type s -name 'csi.sock' 2>/dev/null | head -1)"
+        found="$(csi_sanity_as_root find "${dir}" -maxdepth 3 -type s -name 'csi.sock' 2>/dev/null | head -1 || true)"
         if [[ -n "${found}" ]]; then
             printf '%s' "${found}"
             return 0
         fi
     done
     return 1
+}
+
+# Print what the socket search turned up.
+#
+# A "the socket was not found" failure is only actionable with the
+# host's layout in front of you: whether the directory exists, who
+# owns it, whether it is traversable at all. This dumps the kubelet's
+# plugin directories into the CI log so the next run says *why*
+# instead of just "no".
+#
+# The listing runs as the current user, on purpose: "Permission
+# denied" is itself the answer when the directory is root-only.
+csi_sanity_dump_socket_search() {
+    local dir
+
+    _csi_sanity_log "  the kubelet plugin directories on this host:"
+    for dir in /var/lib/kubelet /var/lib/kubelet/plugins \
+               /var/lib/rancher/k3s/agent/kubelet \
+               /var/lib/rancher/k3s/agent/kubelet/plugins; do
+        _csi_sanity_log "    ${dir}: $(ls -ld "${dir}" 2>&1 | head -1)"
+    done
 }
 
 # Run the csi-sanity suite.
@@ -226,13 +313,14 @@ csi_sanity_run() {
     local -a cmd
 
     cmd=("${CSI_SANITY_BIN}")
-    if [[ ! -w "${socket_path}" ]]; then
-        # The nodeplugin's socket is created by the driver, which runs
-        # as root in the container, so the socket file carries the
-        # default umask's mode (0755) and only root may dial it —
-        # connecting to a unix socket needs write permission on the
-        # socket file. The e2e scripts run as an unprivileged user, so
-        # the suite runs under sudo.
+    if [[ "$(id -u)" != "0" ]] && [[ ! -w "${socket_path}" ]]; then
+        # Dialing a unix socket needs write permission on the socket
+        # file, and *reaching* the file needs permission on every
+        # directory above it. The socket is created by the driver,
+        # which runs as root in the container, and it lives under the
+        # kubelet's plugin directory — root-only on a k3s runner. The
+        # e2e scripts run as an unprivileged user, so the suite runs
+        # under sudo.
         if ! command -v sudo >/dev/null 2>&1; then
             _csi_sanity_log "  no sudo on this host and ${socket_path} is not writable by $(id -un)"
             return 1

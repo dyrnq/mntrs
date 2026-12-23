@@ -737,6 +737,9 @@ csi_e2e_run_sanity_phase() {
     fi
 
     if ! socket="$(csi_sanity_find_socket)"; then
+        # Print what the host actually looks like before failing: a
+        # "socket not found" without the layout is a dead end.
+        csi_sanity_dump_socket_search
         fail "  the nodeplugin's socket was not found — the driver is not serving" 2
     fi
     log "  csi-sanity endpoint: unix://${socket}"

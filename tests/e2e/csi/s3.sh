@@ -126,17 +126,17 @@ csi_e2e_preflight 1
 
 # ---------- 1. build & push image ----------
 if [[ "${SKIP_BUILD:-0}" == "1" ]]; then
-    log "[1/10] skip build (SKIP_BUILD=1), using ${IMAGE}"
+    log "[1/11] skip build (SKIP_BUILD=1), using ${IMAGE}"
 else
-    log "[1/10] building mntrs-csi (glibc)..."
+    log "[1/11] building mntrs-csi (glibc)..."
     csi_e2e_build_push_image
 fi
 
 # ---------- 2. deploy MinIO ----------
 if [[ "${KEEP_MINIO:-0}" == "1" ]] && ${KUBECTL} get namespace "${MINIO_NAMESPACE}" >/dev/null 2>&1; then
-    log "[2/10] MinIO namespace ${MINIO_NAMESPACE} already exists, skipping"
+    log "[2/11] MinIO namespace ${MINIO_NAMESPACE} already exists, skipping"
 else
-    log "[2/10] deploying MinIO to ${MINIO_NAMESPACE}..."
+    log "[2/11] deploying MinIO to ${MINIO_NAMESPACE}..."
     cat <<EOF | ${KUBECTL} apply -f -
 apiVersion: v1
 kind: Namespace
@@ -181,9 +181,9 @@ fi
 
 # ---------- 3. deploy csi-mntrs ----------
 if [[ "${SKIP_DEPLOY:-0}" == "1" ]]; then
-    log "[3/10] skip deploy (SKIP_DEPLOY=1)"
+    log "[3/11] skip deploy (SKIP_DEPLOY=1)"
 else
-    log "[3/10] deploying csi-mntrs to ${CSI_NAMESPACE}..."
+    log "[3/11] deploying csi-mntrs to ${CSI_NAMESPACE}..."
 
     # Pre-create the docker-registry secret so the pod templates can
     # reference it directly. Earlier versions of this script did
@@ -202,7 +202,7 @@ else
 fi
 
 # ---------- 4. create test bucket ----------
-log "[4/10] creating test bucket ${MINIO_BUCKET}..."
+log "[4/11] creating test bucket ${MINIO_BUCKET}..."
 # Always use the in-cluster MinIO endpoint for the create-bucket job, which
 # runs inside k3s and cannot reach host-level endpoints like localhost:9000.
 MINIO_POD_IP=$(${KUBECTL} -n "${MINIO_NAMESPACE}" get pod -l app=minio -o jsonpath='{.items[0].status.podIP}')
@@ -286,7 +286,7 @@ ${KUBECTL} -n "${MINIO_NAMESPACE}" wait --for=condition=Complete job/create-buck
 log "  bucket ready"
 
 # ---------- 5. create PV + PVC + test pod ----------
-log "[5/10] creating PV + PVC + test pod..."
+log "[5/11] creating PV + PVC + test pod..."
 # Always use the in-cluster MinIO service for K8s resources (PV/PVC/StorageClass),
 # since the CSI driver pods run inside k3s and need a cluster-reachable endpoint.
 MINIO_SVC_IP=$(${KUBECTL} -n "${MINIO_NAMESPACE}" get svc minio -o jsonpath='{.spec.clusterIP}')
@@ -337,13 +337,13 @@ log "  waiting for test pod Ready..."
 ${KUBECTL} -n "${E2E_NAMESPACE}" wait --for=condition=Ready pod/"${E2E_POD_NAME}" --timeout=120s
 
 # ---------- 6. run e2e tests ----------
-log "[6/10] running e2e tests in pod..."
+log "[6/11] running e2e tests in pod..."
 csi_e2e_run_static_phase "${E2E_POD_NAME}"
 
 # ---------- 7. dynamic provision e2e ----------
 # Clean up the static PV/PVC/pod before the next phase so names don't
 # clash and so we can re-use the test pod name with a different volume.
-log "[7/10] dynamic provision e2e (StorageClass.parameters + CreateVolume)..."
+log "[7/11] dynamic provision e2e (StorageClass.parameters + CreateVolume)..."
 csi_e2e_delete_static_volume
 
 log "  creating StorageClass ${DYN_SC_NAME} with parameters..."
@@ -415,7 +415,7 @@ csi_e2e_run_dynamic_phase_io "${DYN_POD_NAME}"
 # Core CSI guarantee: data persists across pod recreation. Same
 # PVC, different pod. Exercises the full mntrs-csi publish path
 # a second time without rebuilding the StorageClass / PV.
-log "[8/10] pod rebuild persistence..."
+log "[8/11] pod rebuild persistence..."
 csi_e2e_run_rebuild_phase
 
 # ---------- 9. volume expansion assertion ----------

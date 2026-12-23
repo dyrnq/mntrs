@@ -341,7 +341,16 @@ done
 #   * the phase must be non-vacuous: a focus regex that matches
 #     nothing still exits 0, so the suite's own report has to be read;
 #   * every backend job must install the suite and export the binary,
-#     so the phase cannot silently vanish from one backend.
+#     so the phase cannot silently vanish from one backend;
+#   * the socket lookup has to run as root. The nodeplugin's socket
+#     lives under the kubelet's plugin directory, which on a k3s
+#     runner is root-only — a lookup done as the unprivileged user
+#     reports "not found" for a socket that is right there (this is
+#     not hypothetical: the first CI run of this phase failed exactly
+#     that way, in all three backend jobs);
+#   * the socket path has to come from the deployment rather than from
+#     a hardcoded guess, so a change in the hostPath cannot make the
+#     phase look for a socket that is not there.
 
 SANITY_HELPER="${REPO_ROOT}/tests/e2e/common/csi-sanity-assert.sh"
 
@@ -405,6 +414,28 @@ else
         ok "csi-sanity-assert.sh: the phase checks the suite's own report"
     else
         err "csi-sanity-assert.sh: the phase does not check the suite's report — a focus regex that matches nothing would still pass"
+    fi
+
+    # I25 — the socket lookup has to run as root. The kubelet's plugin
+    # directory is root-only on a k3s runner, so a lookup done as the
+    # unprivileged user the e2e script runs as cannot stat the socket
+    # and reports "not found" for one that is right there.
+    if grep -q 'csi_sanity_as_root()' "${SANITY_HELPER}" \
+        && grep -q 'csi_sanity_as_root test -S' "${SANITY_HELPER}"; then
+        ok "csi-sanity-assert.sh: the socket lookup runs as root"
+    else
+        err "csi-sanity-assert.sh: the socket lookup does not run as root — the kubelet's plugin directory is not traversable by the e2e user"
+    fi
+
+    # I26 — the socket path has to come from the deployment. A
+    # hardcoded hostPath is a guess; the DaemonSet's volume spec is
+    # the truth, and the two drift apart the moment the manifest
+    # changes.
+    if grep -q 'csi_sanity_socket_from_daemonset()' "${SANITY_HELPER}" \
+        && grep -q 'hostPath.path' "${SANITY_HELPER}"; then
+        ok "csi-sanity-assert.sh: the socket path comes from the DaemonSet's hostPath"
+    else
+        err "csi-sanity-assert.sh: the socket path is a hardcoded guess — it has to be read from the DaemonSet's hostPath"
     fi
 fi
 
