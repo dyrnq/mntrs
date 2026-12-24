@@ -674,11 +674,24 @@ mod tests {
 
     /// The process-wide exposition carries both halves: the FUSE-level
     /// counters and opendal's backend metrics.
-    #[test]
-    fn exposition_carries_the_opendal_section() {
+    ///
+    /// A metric family only reaches the exposition once it holds a
+    /// series, and the first series is created by the first observed
+    /// operation. The test therefore drives one through the
+    /// process-wide layer instead of hoping that another test has
+    /// recorded something by now — otherwise it fails whenever it
+    /// happens to run first.
+    #[tokio::test]
+    async fn exposition_carries_the_opendal_section() {
         // Installing the metrics is idempotent — the first caller
         // wins, the rest get `false`.
         init_opendal_metrics();
+        let layer = opendal_metrics_layer().expect("the metrics are installed");
+        let op = opendal::Operator::new(opendal::services::Memory::default())
+            .unwrap()
+            .layer(layer);
+        op.write("exposition-probe.txt", "hi").await.unwrap();
+
         let text = exposition();
         assert!(
             text.contains("fuse_request_total"),
