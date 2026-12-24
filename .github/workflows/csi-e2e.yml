@@ -89,6 +89,23 @@ jobs:
           registry_username: ${{ github.actor }}
           registry_password: ${{ secrets.GITHUB_TOKEN }}
 
+      # The CSI protocol conformance suite (issue #739). The e2e script
+      # runs it against the nodeplugin that is already serving this
+      # backend's volumes, so the binary has to be on the runner.
+      #
+      # The version is pinned: the suite's spec set decides which
+      # specs the phase has to skip (see
+      # tests/e2e/common/csi-sanity-assert.sh). The release publishes
+      # no prebuilt binary, so it is built from source.
+      - name: Install csi-sanity
+        run: |
+          set -e
+          go install github.com/kubernetes-csi/csi-test/v5/cmd/csi-sanity@v5.6.0
+          CSI_SANITY="$(go env GOPATH)/bin/csi-sanity"
+          [ -x "$CSI_SANITY" ] || { echo "::error::csi-sanity not available"; exit 1; }
+          "$CSI_SANITY" --version
+          echo "CSI_SANITY_BIN=$CSI_SANITY" >> "$GITHUB_ENV"
+
       - name: Run e2e
         env:
           KUBECONFIG: /tmp/kubeconfig
@@ -182,6 +199,23 @@ jobs:
         run: |
           . tests/e2e/common/deploy-hdfs-pod.sh
           deploy_hdfs_pod simple csi-mntrs /tmp/kubeconfig
+
+      # The CSI protocol conformance suite (issue #739). The e2e script
+      # runs it against the nodeplugin that is already serving this
+      # backend's volumes, so the binary has to be on the runner.
+      #
+      # The version is pinned: the suite's spec set decides which
+      # specs the phase has to skip (see
+      # tests/e2e/common/csi-sanity-assert.sh). The release publishes
+      # no prebuilt binary, so it is built from source.
+      - name: Install csi-sanity
+        run: |
+          set -e
+          go install github.com/kubernetes-csi/csi-test/v5/cmd/csi-sanity@v5.6.0
+          CSI_SANITY="$(go env GOPATH)/bin/csi-sanity"
+          [ -x "$CSI_SANITY" ] || { echo "::error::csi-sanity not available"; exit 1; }
+          "$CSI_SANITY" --version
+          echo "CSI_SANITY_BIN=$CSI_SANITY" >> "$GITHUB_ENV"
 
       - name: Run e2e
         run: |
@@ -323,6 +357,23 @@ jobs:
         run: |
           . tests/e2e/common/deploy-hdfs-pod.sh
           deploy_hdfs_pod kerberos csi-mntrs /tmp/kubeconfig
+
+      # The CSI protocol conformance suite (issue #739). The e2e script
+      # runs it against the nodeplugin that is already serving this
+      # backend's volumes, so the binary has to be on the runner.
+      #
+      # The version is pinned: the suite's spec set decides which
+      # specs the phase has to skip (see
+      # tests/e2e/common/csi-sanity-assert.sh). The release publishes
+      # no prebuilt binary, so it is built from source.
+      - name: Install csi-sanity
+        run: |
+          set -e
+          go install github.com/kubernetes-csi/csi-test/v5/cmd/csi-sanity@v5.6.0
+          CSI_SANITY="$(go env GOPATH)/bin/csi-sanity"
+          [ -x "$CSI_SANITY" ] || { echo "::error::csi-sanity not available"; exit 1; }
+          "$CSI_SANITY" --version
+          echo "CSI_SANITY_BIN=$CSI_SANITY" >> "$GITHUB_ENV"
 
       - name: Run e2e
         run: |

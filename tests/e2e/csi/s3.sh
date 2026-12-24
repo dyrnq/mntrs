@@ -126,17 +126,17 @@ csi_e2e_preflight 1
 
 # ---------- 1. build & push image ----------
 if [[ "${SKIP_BUILD:-0}" == "1" ]]; then
-    log "[1/10] skip build (SKIP_BUILD=1), using ${IMAGE}"
+    log "[1/11] skip build (SKIP_BUILD=1), using ${IMAGE}"
 else
-    log "[1/10] building mntrs-csi (glibc)..."
+    log "[1/11] building mntrs-csi (glibc)..."
     csi_e2e_build_push_image
 fi
 
 # ---------- 2. deploy MinIO ----------
 if [[ "${KEEP_MINIO:-0}" == "1" ]] && ${KUBECTL} get namespace "${MINIO_NAMESPACE}" >/dev/null 2>&1; then
-    log "[2/10] MinIO namespace ${MINIO_NAMESPACE} already exists, skipping"
+    log "[2/11] MinIO namespace ${MINIO_NAMESPACE} already exists, skipping"
 else
-    log "[2/10] deploying MinIO to ${MINIO_NAMESPACE}..."
+    log "[2/11] deploying MinIO to ${MINIO_NAMESPACE}..."
     cat <<EOF | ${KUBECTL} apply -f -
 apiVersion: v1
 kind: Namespace
@@ -181,9 +181,9 @@ fi
 
 # ---------- 3. deploy csi-mntrs ----------
 if [[ "${SKIP_DEPLOY:-0}" == "1" ]]; then
-    log "[3/10] skip deploy (SKIP_DEPLOY=1)"
+    log "[3/11] skip deploy (SKIP_DEPLOY=1)"
 else
-    log "[3/10] deploying csi-mntrs to ${CSI_NAMESPACE}..."
+    log "[3/11] deploying csi-mntrs to ${CSI_NAMESPACE}..."
 
     # Pre-create the docker-registry secret so the pod templates can
     # reference it directly. Earlier versions of this script did
@@ -202,7 +202,7 @@ else
 fi
 
 # ---------- 4. create test bucket ----------
-log "[4/10] creating test bucket ${MINIO_BUCKET}..."
+log "[4/11] creating test bucket ${MINIO_BUCKET}..."
 # Always use the in-cluster MinIO endpoint for the create-bucket job, which
 # runs inside k3s and cannot reach host-level endpoints like localhost:9000.
 MINIO_POD_IP=$(${KUBECTL} -n "${MINIO_NAMESPACE}" get pod -l app=minio -o jsonpath='{.items[0].status.podIP}')
@@ -273,7 +273,7 @@ spec:
           # the dynamic pod sees a pre-existing file there.
           c = req("PUT", "/${MINIO_BUCKET}/${DYN_PREFIX}/pre-existing.txt", b"hello from csi e2e\n")
           if c != 200: raise SystemExit(f"prefixed upload failed: {c}")
-          # With `pathPattern` the dynamic volume is rooted one level
+          # With \`pathPattern\` the dynamic volume is rooted one level
           # deeper: s3://<bucket>/<DYN_PREFIX>/<namespace>/<pvc>
           # (issue #742). Seed that path as well, otherwise the
           # dynamic pod mounts an empty volume and the "pre-existing
@@ -286,7 +286,7 @@ ${KUBECTL} -n "${MINIO_NAMESPACE}" wait --for=condition=Complete job/create-buck
 log "  bucket ready"
 
 # ---------- 5. create PV + PVC + test pod ----------
-log "[5/10] creating PV + PVC + test pod..."
+log "[5/11] creating PV + PVC + test pod..."
 # Always use the in-cluster MinIO service for K8s resources (PV/PVC/StorageClass),
 # since the CSI driver pods run inside k3s and need a cluster-reachable endpoint.
 MINIO_SVC_IP=$(${KUBECTL} -n "${MINIO_NAMESPACE}" get svc minio -o jsonpath='{.spec.clusterIP}')
@@ -337,13 +337,13 @@ log "  waiting for test pod Ready..."
 ${KUBECTL} -n "${E2E_NAMESPACE}" wait --for=condition=Ready pod/"${E2E_POD_NAME}" --timeout=120s
 
 # ---------- 6. run e2e tests ----------
-log "[6/10] running e2e tests in pod..."
+log "[6/11] running e2e tests in pod..."
 csi_e2e_run_static_phase "${E2E_POD_NAME}"
 
 # ---------- 7. dynamic provision e2e ----------
 # Clean up the static PV/PVC/pod before the next phase so names don't
 # clash and so we can re-use the test pod name with a different volume.
-log "[7/10] dynamic provision e2e (StorageClass.parameters + CreateVolume)..."
+log "[7/11] dynamic provision e2e (StorageClass.parameters + CreateVolume)..."
 csi_e2e_delete_static_volume
 
 log "  creating StorageClass ${DYN_SC_NAME} with parameters..."
@@ -415,7 +415,7 @@ csi_e2e_run_dynamic_phase_io "${DYN_POD_NAME}"
 # Core CSI guarantee: data persists across pod recreation. Same
 # PVC, different pod. Exercises the full mntrs-csi publish path
 # a second time without rebuilding the StorageClass / PV.
-log "[8/10] pod rebuild persistence..."
+log "[8/11] pod rebuild persistence..."
 csi_e2e_run_rebuild_phase
 
 # ---------- 9. volume expansion assertion ----------
@@ -430,7 +430,7 @@ csi_e2e_run_rebuild_phase
 # nothing about the driver: even if the driver started advertising
 # EXPAND_VOLUME tomorrow, that check would have stayed green. The
 # size comparison below is about the driver.
-log "[9/10] volume expansion assertion (the driver implements no expansion)..."
+log "[9/11] volume expansion assertion (the driver implements no expansion)..."
 csi_e2e_assert_no_expansion_capability
 
 # The StorageClass is part of the same story, but it is a *user*
@@ -443,10 +443,20 @@ log "  StorageClass ${DYN_SC_NAME}.allowVolumeExpansion = ${ALLOW_EXPAND:-<unset
 
 csi_e2e_assert_size_unchanged_after_resize
 
-# ---------- 10. summary ----------
+# ---------- 10. CSI protocol conformance (issue #739) ----------
+# The e2e assertions above all look at the data path. This phase runs
+# the reference conformance suite — csi-sanity, somebody else's
+# implementation of the CSI spec's expectations — against the driver
+# that is serving this job's volumes, so the Controller RPCs a
+# StorageClass depends on are checked at the protocol level against
+# S3 as well.
+log "[10/11] CSI protocol conformance (csi-sanity)..."
+csi_e2e_run_sanity_phase
+
+# ---------- 11. summary ----------
 # `fail` aborts on the first failure, so reaching this point means every
 # check passed. The tally is printed here on the success path and by
 # cleanup() on the failure path (a failing run never reaches this line).
-log "[10/10] e2e done: ${PASS} passed, ${FAIL} failed"
+log "[11/11] e2e done: ${PASS} passed, ${FAIL} failed"
 [[ "${FAIL}" -eq 0 ]] || exit 2
 exit 0
