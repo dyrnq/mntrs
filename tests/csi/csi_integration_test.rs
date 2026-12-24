@@ -1,20 +1,44 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::zombie_processes)]
-//! CSI plugin integration tests — Linux binary-spawn variants.
+//! CSI driver smoke test — the driver *binary* as a subprocess.
 //!
 //! Spawns an `mntrs-csi` subprocess and checks that it comes up on
-//! its Unix-socket endpoint. The `csi/mntrs-csi` sub-crate is
-//! unix-only at the crate level
+//! its Unix-socket endpoint and stays up. The `csi/mntrs-csi`
+//! sub-crate is unix-only at the crate level
 //! (`[target.'cfg(not(windows))'.dependencies]`), so on Windows this
 //! file isn't compiled at all.
 //!
 //! Build requirement: `cargo build --package mntrs-csi`
 //! before running, since we spawn the compiled binary directly.
 //!
-//! Scope: these tests assert that the driver **starts and keeps
-//! running** — that the socket appears and stays there. They do not
-//! speak gRPC; the protocol-level assertions for the CSI RPCs are
-//! tracked separately in issue #739.
+//! Scope: this file asserts that the driver **starts and keeps
+//! running** — that the endpoint is a Unix socket and stays one. It
+//! does not speak gRPC, and the test names below say exactly that.
+//!
+//! Where the RPC assertions live
+//! ------------------------------
+//!
+//! The tests that used to live here were named after CSI RPCs —
+//! `test_csi_identity_get_plugin_info`, `test_csi_identity_probe`,
+//! `test_csi_controller_get_capabilities`, … — while their bodies
+//! only ever asserted that the socket file exists:
+//!
+//! ```text
+//! assert!(Path::new(&socket).exists(), "CSI socket should exist");
+//! ```
+//!
+//! Seven names promising seven RPCs, seven copies of the same one
+//! assertion. Issue #739 called that out as the repository's
+//! "false advertising" layer, and the protocol-level assertions now
+//! live where they can actually be made:
+//! `csi/mntrs-csi/tests/csi_protocol_test.rs` speaks real gRPC to a
+//! real driver process over its Unix socket and asserts the response
+//! bodies of all 26 CSI RPCs.
+//!
+//! What is left here is what only this layer can check: that the
+//! *binary* starts, binds its endpoint, and survives its first
+//! moments. Two tests, because there are two distinct behaviours —
+//! it comes up, and it stays up.
 //!
 //! Why this file looks the way it does (issue #737)
 //! ------------------------------------------------
@@ -41,8 +65,7 @@
 //! The fixes: a `CsiServer` guard that kills the child on drop, a
 //! per-test socket path, and `Stdio::null()` for the child's
 //! streams so a leaked process can never wedge the test harness
-//! again. All three now live in `tests/csi/common/mod.rs`, shared
-//! with `csi_full_integration_test.rs`.
+//! again. All three now live in `tests/csi/common/mod.rs`.
 //!
 //! Issue #737 (follow-up): the binary lookup was
 //! `current_exe().parent().parent()`, which assumes one specific cargo
@@ -53,14 +76,10 @@
 
 mod common;
 
-use common::start_csi_server;
-
-// ============================================================
-// Identity Service Tests
-// ============================================================
+use common::{is_socket, start_csi_server};
 
 #[test]
-fn test_csi_identity_get_plugin_info() {
+fn driver_starts_and_serves_on_its_unix_socket() {
     let server = start_csi_server();
 
     assert!(
@@ -68,65 +87,24 @@ fn test_csi_identity_get_plugin_info() {
         "CSI socket should exist: {}",
         server.socket().display()
     );
+    assert!(
+        is_socket(server.socket()),
+        "CSI endpoint should be a Unix socket, not a plain file: {}",
+        server.socket().display()
+    );
 }
 
 #[test]
-fn test_csi_identity_probe() {
-    let server = start_csi_server();
-
-    assert!(server.socket().exists());
-}
-
-#[test]
-fn test_csi_server_survives_repeated_probes() {
+fn driver_keeps_running_after_startup() {
     // The server is a long-running process; make sure it is still
-    // there a moment after startup rather than crashing on the
-    // first request.
+    // there a moment after startup rather than dying on the first
+    // request.
     let server = start_csi_server();
     std::thread::sleep(std::time::Duration::from_millis(500));
 
-    assert!(server.socket().exists());
-}
-
-// ============================================================
-// Controller Service Tests
-// ============================================================
-
-#[test]
-fn test_csi_controller_get_capabilities() {
-    let server = start_csi_server();
-
-    assert!(server.socket().exists());
-}
-
-#[test]
-fn test_csi_controller_create_volume_not_supported() {
-    let server = start_csi_server();
-
-    assert!(server.socket().exists());
-}
-
-// ============================================================
-// Node Service Tests
-// ============================================================
-
-#[test]
-fn test_csi_node_get_capabilities() {
-    let server = start_csi_server();
-
-    assert!(server.socket().exists());
-}
-
-#[test]
-fn test_csi_node_publish_volume_invalid_params() {
-    let server = start_csi_server();
-
-    assert!(server.socket().exists());
-}
-
-#[test]
-fn test_csi_node_unpublish_volume() {
-    let server = start_csi_server();
-
-    assert!(server.socket().exists());
+    assert!(
+        is_socket(server.socket()),
+        "CSI endpoint should still be a Unix socket: {}",
+        server.socket().display()
+    );
 }
