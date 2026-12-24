@@ -910,30 +910,30 @@ pub fn mount_internal(
         // saturating memory or concurrent-upload
         // pools. Operators who want serial can pass
         // `--vfs-read-chunk-streams=0` on the CLI.
-        4,               // vfs_read_chunk_streams (parallel)
-        16777216,        // vfs_prefetch_threshold (16 MiB)
-        64,              // vfs_prefetch_queue_mb
-        false,           // vfs_fast_fingerprint
-        false,           // async_read
-        false,           // vfs_refresh
-        0,               // vfs_refresh_secs (--vfs-refresh, issue #592; 0 = disabled)
-        false,           // vfs_case_insensitive
-        false,           // no_implicit_dir
-        false,           // vfs_block_norm_dupes
-        false,           // vfs_links
-        false,           // vfs_used_is_size
-        None,            // vfs_metadata_extension
-        None,            // storage_class
-        1,               // vfs_write_wait (1s)
-        1,               // vfs_read_wait (1s)
-        60,              // vfs_cache_poll_interval
-        0,               // vfs_handle_caching
-        0,               // vfs_disk_space_total_size (off)
+        4,         // vfs_read_chunk_streams (parallel)
+        16777216,  // vfs_prefetch_threshold (16 MiB)
+        64,        // vfs_prefetch_queue_mb
+        false,     // vfs_fast_fingerprint
+        false,     // async_read
+        false,     // vfs_refresh
+        0,         // vfs_refresh_secs (--vfs-refresh, issue #592; 0 = disabled)
+        false,     // vfs_case_insensitive
+        false,     // no_implicit_dir
+        false,     // vfs_block_norm_dupes
+        false,     // vfs_links
+        false,     // vfs_used_is_size
+        None,      // vfs_metadata_extension
+        None,      // storage_class
+        1,         // vfs_write_wait (1s)
+        1,         // vfs_read_wait (1s)
+        60,        // vfs_cache_poll_interval
+        0,         // vfs_handle_caching
+        0,         // vfs_disk_space_total_size (off)
         false, // vfs_read_stale_on_backend_error (CSI: never stale-on-error; data integrity > uptime)
         0, // winfsp_dispatcher_threads (CSI: driver default 8; CSI pods don't need pinned count)
         64 * 1024, // max_xattr_size (CSI: macFUSE 64 KiB cap; CSI runs on Linux so this is effectively advisory, but the warn hook is still useful for users who mirror the same flag on macOS)
-        None,      // metrics_backend (issue #157: the CSI driver has no command line, so MNTRS_METRICS_BACKEND decides)
-        None,      // metrics_file (issue #157: the CSI driver uses MNTRS_METRICS_FILE)
+        None, // metrics_backend (issue #157: the CSI driver has no command line, so MNTRS_METRICS_BACKEND decides)
+        None, // metrics_file (issue #157: the CSI driver uses MNTRS_METRICS_FILE)
     )
 }
 
