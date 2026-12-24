@@ -182,6 +182,17 @@ jobs:
           fi
           echo "✅ ${{ matrix.backend.name }} mount OK (incl. integration-only extras)"
 
+      # ---- Issue #724: conditional (compare-and-swap) delete ----
+      # The mount must not delete an object generation the caller
+      # never observed. The bucket object is replaced out-of-band
+      # (aws s3 cp) between the mount's read and the `rm`: the `rm`
+      # must be refused (the new generation survives), and the
+      # retry must delete the current version.
+      - name: Test conditional delete (S3 only)
+        if: matrix.backend.name == 's3'
+        run: |
+          ./tests/e2e/mount/cas_delete_test.sh /mnt/mntrs-test test-bucket http://localhost:9000
+
       # HDFS diagnostic dump — runs on success OR failure (always()),
       # BEFORE Cleanup so the container still exists. Bundles the
       # full container log, dfsadmin -report, host-side port listings,

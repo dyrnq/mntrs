@@ -214,6 +214,7 @@ fn happy_path_uploads_and_removes_dirty_sidecar() {
             kind: FileType::RegularFile,
             size: 5,
             mtime: None,
+            etag: None,
         },
     );
 
