@@ -384,3 +384,10 @@ jobs:
 
       - name: Test the csi-sanity phase assertion
         run: bash tests/e2e/csi/csi-sanity-assert-test.sh
+
+      # Issue #706: the pod-rebuild phase waits for the data to reach
+      # the BACKEND (out of band) instead of sleeping a fixed 10 s, and
+      # names the broken leg when it does not. The behaviour test runs
+      # the phase out of the real shared core with a stubbed kubectl.
+      - name: Test the CSI e2e rebuild phase
+        run: bash tests/e2e/csi/rebuild-phase-test.sh

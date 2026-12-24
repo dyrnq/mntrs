@@ -47,14 +47,15 @@ err() { printf '\033[1;31m[FAIL]\033[0m %s\n' "$*" >&2; ERRORS=$((ERRORS + 1)); 
 ok()  { printf '\033[1;32m[ OK ]\033[0m %s\n' "$*"; }
 
 # The driver scripts are the e2e backends. Two harnesses live in this
-# directory too — the lint itself, the failure-path behaviour test and
-# the csi-sanity assertion test — and they are not drivers: they have
-# no fail()/cleanup() contract.
+# directory too — the lint itself, the failure-path behaviour test,
+# the csi-sanity assertion test and the rebuild-phase behaviour test —
+# and they are not drivers: they have no fail()/cleanup() contract.
 # A new harness added here has to be excluded as well (the lint will
 # fail loudly until it is).
 mapfile -t SCRIPTS < <(find "${SCRIPT_DIR}" -maxdepth 1 -name '*.sh' \
     ! -name 'lint-*.sh' ! -name 'failure-path-test.sh' \
-    ! -name 'csi-sanity-assert-test.sh' | sort)
+    ! -name 'csi-sanity-assert-test.sh' \
+    ! -name 'rebuild-phase-test.sh' | sort)
 
 if [[ "${#SCRIPTS[@]}" -eq 0 ]]; then
     err "no e2e scripts found in ${SCRIPT_DIR}"
@@ -492,6 +493,29 @@ if [[ -f "${SANITY_ASSERT_TEST}" ]] \
     ok "csi-sanity-assert-test.sh: the assertion's test exists and runs in CI"
 else
     err "csi-sanity-assert-test.sh: the assertion's test is missing or does not run in CI"
+fi
+
+# I30 — the rebuild phase's backend confirmation (issue #706) has to be
+# tested too, and the test has to run in CI: the whole point of the
+# change is that the phase *fails* with a diagnosis instead of a bare
+# md5 mismatch, and only a behaviour test can tell the two apart.
+REBUILD_TEST="${REPO_ROOT}/tests/e2e/csi/rebuild-phase-test.sh"
+if [[ -f "${REBUILD_TEST}" ]] \
+    && grep -q 'rebuild-phase-test.sh' "${CI_YML}"; then
+    ok "rebuild-phase-test.sh: the rebuild phase's behaviour is tested and the test runs in CI"
+else
+    err "rebuild-phase-test.sh: the rebuild phase's behaviour test is missing or does not run in CI"
+fi
+
+# I31 — the fixed-wait fallback has to stay: a driver that cannot read
+# its backend out of band (the S3 driver) still has to run the phase,
+# and the fallback is the only thing that keeps it working.
+if [[ -n "${CORE}" ]] \
+    && grep -q 'csi_e2e_backend_object_md5' "${CORE}" \
+    && grep -q 'waiting 10s for writeback queue to flush' "${CORE}"; then
+    ok "csi-e2e-core.sh: the fixed wait stays the fallback for drivers without the hook"
+else
+    err "csi-e2e-core.sh: the fixed wait is gone — a driver without an out-of-band reader has no way to wait"
 fi
 
 printf '=== %d error(s) ===\n' "${ERRORS}"
