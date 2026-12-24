@@ -47,6 +47,12 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/csi-sanity-assert.XXXXXX")"
 FIXTURE="${WORK}/suite-output.log"
 
 # The specs csi-test v5.6.0 runs against the driver on the S3 backend.
+#
+# The three "should fail ..." specs at the end are the ones the driver
+# used to get wrong: it accepted the missing name, the missing
+# capability list and the missing volume id. Since issue #771 it
+# rejects all three, so the specs run and pass instead of being
+# skipped.
 RAN_SPECS=(
     "Identity Service GetPluginCapabilities should return appropriate capabilities"
     "Identity Service Probe should return appropriate information"
@@ -60,6 +66,9 @@ RAN_SPECS=(
     "Controller Service [Controller Server] CreateVolume should not fail when creating volume with maximum-length name"
     "Controller Service [Controller Server] DeleteVolume should succeed when an invalid volume id is used"
     "Controller Service [Controller Server] DeleteVolume should return appropriate values (no optional values added)"
+    "Controller Service [Controller Server] CreateVolume should fail when no name is provided"
+    "Controller Service [Controller Server] CreateVolume should fail when no volume capabilities are provided"
+    "Controller Service [Controller Server] DeleteVolume should fail when no volume id is provided"
 )
 
 # The spec the suite skips itself: the driver does not implement the
@@ -97,8 +106,8 @@ SKIP_MARK="$(printf 'S \033[1m[SKIPPED]\033[0m \033[1m[0.001 seconds]\033[0m')"
     printf -- '  [It] /home/runner/go/pkg/mod/github.com/kubernetes-csi/csi-test/v5@v5.6.0/pkg/sanity/groupcontroller.go:90\n'
     printf -- '\n'
     printf -- '  [SKIPPED] GroupControllerService not supported\n'
-    printf -- 'Ran 12 of 103 Specs in 0.042 seconds\n'
-    printf -- 'SUCCESS! -- 12 Passed | 0 Failed | 1 Pending | 90 Skipped\n'
+    printf -- 'Ran 15 of 103 Specs in 0.042 seconds\n'
+    printf -- 'SUCCESS! -- 15 Passed | 0 Failed | 1 Pending | 87 Skipped\n'
 } > "${FIXTURE}"
 
 # --- the parser tells the specs that ran from the ones skipped ---

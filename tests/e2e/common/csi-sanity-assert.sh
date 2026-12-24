@@ -92,32 +92,47 @@ CSI_SANITY_FOCUS='ControllerGetCapabilities|CreateVolume|DeleteVolume|NodeGetCap
 
 # The specs the driver deliberately does not satisfy, and why.
 #
-#   * no name / no capabilities -> the CSI spec asks for
-#     INVALID_ARGUMENT; the driver accepts the request.
 #   * the same name with a different capacity -> the spec asks for
 #     ALREADY_EXISTS. The driver is stateless: its volume id is the
-#     storage URL, so it cannot tell the two requests apart.
-#   * no volume id -> the spec asks for INVALID_ARGUMENT. DeleteVolume
-#     is a no-op by design (it never deletes the bucket).
+#     storage URL, so it cannot tell the two requests apart. It needs
+#     a name -> capacity map, which is its own issue (#772).
 #
-# The patterns are scoped by their suite ("CreateVolume...",
-# "DeleteVolume...") on purpose: the same It text exists in the
-# node-side suites, and an unscoped alternation would skip those too.
+# The three INVALID_ARGUMENT specs that used to be here — "no name",
+# "no volume capabilities" and "no volume id" — are gone since issue
+# #771: the driver rejects those fields now, so the specs run and
+# pass. The rejection is pinned by the protocol tests in
+# csi/mntrs-csi/tests/csi_protocol_test.rs, which assert the error
+# code and the exact message for every REQUIRED field.
+#
+# The list must not grow: every alternative here suppresses a spec
+# the driver does not satisfy, so adding one hides a regression
+# instead of reporting it. The lint in tests/e2e/csi/lint-failure-
+# paths.sh (invariant I32) holds the list to this one entry — a
+# change that genuinely needs another gap has to update that
+# invariant in the same commit.
+#
+# The pattern is scoped by its suite ("CreateVolume...") on purpose:
+# the same It text exists in the node-side suites, and an unscoped
+# alternation would skip those too.
 #
 # This list describes the spec set of csi-test v5.6.0, which is the
 # version the CI workflow pins.
-CSI_SANITY_SKIP='CreateVolume.*should fail when no name is provided|CreateVolume.*should fail when no volume capabilities are provided|CreateVolume.*should fail when requesting to create a volume with already existing name and different capacity|DeleteVolume.*should fail when no volume id is provided'
+CSI_SANITY_SKIP='CreateVolume.*should fail when requesting to create a volume with already existing name and different capacity'
 
 # How many specs the focused set runs on csi-test v5.6.0.
 #
-# The focus regex selects 20 of the suite's 103 specs ("Will run 20 of
-# 103 specs"); of those 12 run, 1 is pending and 7 the suite skips
-# itself (the capability-gated source-snapshot / source-volume /
-# attribute-class specs). The phase asserts that the suite really *ran*
-# at least CSI_SANITY_MIN_SPECS of them: a focus regex that matches
-# nothing leaves ginkgo with nothing to do, and it exits 0 when it
-# runs no spec at all. That is the same false-green shape issue #738
-# was about, one level down.
+# The focus regex selects a set of the suite's specs; of those, the
+# skip list above removes the ones the driver does not satisfy, some
+# are pending, and the suite skips others itself (the capability-gated
+# source-snapshot / source-volume / attribute-class specs). The phase
+# asserts that the suite really *ran* at least CSI_SANITY_MIN_SPECS of
+# them: a focus regex that matches nothing leaves ginkgo with nothing
+# to do, and it exits 0 when it runs no spec at all. That is the same
+# false-green shape issue #738 was about, one level down.
+#
+# The exact count moves with every csi-test version bump, and nothing
+# asserts it — the floor is deliberately loose so a version bump does
+# not turn the phase red for no reason.
 CSI_SANITY_MIN_SPECS=10
 
 # The RPCs the suite has to have *run* — not merely to know about. If

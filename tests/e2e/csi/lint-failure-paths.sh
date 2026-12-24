@@ -408,6 +408,32 @@ else
         fi
     fi
 
+    # I32 — the skip list must not grow.
+    #
+    # Every alternative in the skip list suppresses a spec the driver
+    # does not satisfy. Adding one is therefore the easiest way to
+    # silence a real regression — the suite stops running the spec,
+    # the phase stays green, and nothing says why. Since issue #771
+    # the driver rejects every REQUIRED field it can check, and the
+    # list is down to the one gap that needs a design change (the
+    # ALREADY_EXISTS case, issue #772).
+    #
+    # A change that genuinely needs another gap has to update this
+    # invariant in the same commit — that is the point of it: the
+    # list is a registry of known gaps, and adding to it is a
+    # deliberate act, not a way to make a red job green.
+    skip_value="${skip_line#CSI_SANITY_SKIP=}"
+    skip_value="${skip_value%\'}"
+    skip_value="${skip_value#\'}"
+    IFS='|' read -r -a skip_parts <<<"${skip_value}"
+    if [[ "${#skip_parts[@]}" -ne 1 ]]; then
+        err "csi-sanity-assert.sh: the skip list holds ${#skip_parts[@]} alternatives, expected exactly 1 — every extra one hides a spec the driver does not satisfy"
+    elif [[ "${skip_parts[0]}" != *"already existing name and different capacity"* ]]; then
+        err "csi-sanity-assert.sh: the skip list no longer holds the one known gap (the ALREADY_EXISTS case)"
+    else
+        ok "csi-sanity-assert.sh: the skip list holds only the one known gap"
+    fi
+
     # I22 — the phase must check what the suite actually did. A focus
     # regex that matches nothing (a renamed spec, a typo) still exits 0
     # — the same false-green shape issue #738 was about, one level
