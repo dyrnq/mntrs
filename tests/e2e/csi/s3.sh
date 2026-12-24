@@ -273,7 +273,7 @@ spec:
           # the dynamic pod sees a pre-existing file there.
           c = req("PUT", "/${MINIO_BUCKET}/${DYN_PREFIX}/pre-existing.txt", b"hello from csi e2e\n")
           if c != 200: raise SystemExit(f"prefixed upload failed: {c}")
-          # With `pathPattern` the dynamic volume is rooted one level
+          # With \`pathPattern\` the dynamic volume is rooted one level
           # deeper: s3://<bucket>/<DYN_PREFIX>/<namespace>/<pvc>
           # (issue #742). Seed that path as well, otherwise the
           # dynamic pod mounts an empty volume and the "pre-existing
