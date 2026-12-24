@@ -269,6 +269,52 @@ Three-tier cache: **memory → disk → remote**. Block-level (8 MB) indexing. D
 
 ---
 
+## Metrics
+
+`--metrics-backend prometheus` turns on opendal-level metrics. The
+`PrometheusClientLayer` measures every backend operation — latency,
+bytes, errors, in-flight requests — and the daemon writes the
+Prometheus text exposition to `--metrics-file` (or logs it, when no
+file is given).
+
+| Flag | CLI default | Effective default | Description |
+|------|-------------|------------------|-------------|
+| `--metrics-backend` | `none` | `none` | `none` / `prometheus` — enable the opendal Prometheus layer (issue #157) |
+| `--metrics-file` | (unset) | (unset) | Path the exposition is written to (atomically: written to `<path>.<pid>.tmp`, then renamed) |
+
+| Environment variable | Default | Description |
+|---|---|---|
+| `MNTRS_METRICS_BACKEND` | `none` | Same as `--metrics-backend`. The CLI flag wins over the variable; the variable wins over the default. |
+| `MNTRS_METRICS_FILE` | (unset) | Same as `--metrics-file`. The CLI flag wins over the variable. |
+| `MNTRS_METRICS_INTERVAL_SECS` | `60` | How often the exposition is refreshed. The first write happens immediately. |
+
+```bash
+# Write the exposition where a Prometheus textfile collector watches it
+mntrs mount s3://bucket /mnt/x \
+  --metrics-backend prometheus \
+  --metrics-file /var/lib/node_exporter/textfile/mntrs.prom
+
+# The CSI driver has no command line — the environment decides
+MNTRS_METRICS_BACKEND=prometheus \
+MNTRS_METRICS_FILE=/var/lib/node_exporter/textfile/mntrs.prom \
+  mntrs-csi
+```
+
+The exposed metric families are opendal's own:
+`opendal_operation_duration_seconds`, `opendal_operation_bytes`,
+`opendal_operation_errors_total`, `opendal_operation_executing` and
+`opendal_operation_ttfb_seconds`, labelled by `scheme`, `namespace`,
+`root`, `operation`, `error` and `status_code`. The mntrs-level
+counters (FUSE operations, cache hit ratio) are prepended to the same
+exposition.
+
+The registry is **process-wide**: the CSI node plugin mounts one volume
+per PVC and every one of those mounts shares the same metric families,
+so a second volume reuses the registry instead of registering the same
+metric names twice (which `prometheus_client` treats as a panic).
+
+---
+
 ## Performance
 
 | Flag | CLI default | Effective default | Description |

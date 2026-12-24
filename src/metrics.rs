@@ -447,6 +447,112 @@ pub fn global() -> Arc<Metrics> {
     Arc::clone(&METRICS)
 }
 
+// ── issue #157: opendal-level Prometheus metrics ─────────────────
+//
+// The counters above count what the *filesystem* did. They say
+// nothing about what the *backend* did: how long a `stat` took on the
+// wire, how many requests came back 503, how many bytes went out.
+// opendal ships a layer that measures exactly that
+// (`PrometheusClientLayer`, issue #157); this section owns the
+// registry it writes into and hands the layer out.
+//
+// The registry is process-wide and the layer is built **once**:
+// `prometheus_client`'s registry panics when the same metric name is
+// registered twice, and the CSI node plugin stages one volume per PVC
+// — one operator per mount — so a per-operator registry would blow up
+// on the second volume. Cloning the layer instead shares the metric
+// families across every operator in the process.
+
+/// The registry opendal's `PrometheusClientLayer` writes into.
+pub type PrometheusRegistry = prometheus_client::registry::Registry;
+
+/// The opendal-level metrics: the registry plus the layer that feeds
+/// it.
+pub struct OpendalMetrics {
+    registry: Arc<PrometheusRegistry>,
+    layer: opendal::layers::PrometheusClientLayer,
+}
+
+impl OpendalMetrics {
+    /// Render the registry in the Prometheus text exposition format.
+    pub fn exposition(&self) -> String {
+        let mut buf = String::new();
+        if let Err(e) = prometheus_client::encoding::text::encode(&mut buf, &self.registry) {
+            tracing::warn!(
+                target: "mntrs::metrics",
+                error = %e,
+                "failed to encode the opendal metrics"
+            );
+        }
+        buf
+    }
+}
+
+/// The process-wide opendal metrics. `OnceLock` so the layer is built
+/// exactly once per process.
+static OPENDAL_METRICS: std::sync::LazyLock<std::sync::OnceLock<OpendalMetrics>> =
+    std::sync::LazyLock::new(std::sync::OnceLock::new);
+
+/// Install the process-wide opendal metrics (issue #157).
+///
+/// Returns `true` when this call created them and `false` when they
+/// were already installed — the CSI driver mounts one volume per PVC
+/// and every one of those mounts calls this.
+pub fn init_opendal_metrics() -> bool {
+    if OPENDAL_METRICS.get().is_some() {
+        return false;
+    }
+    let mut registry = PrometheusRegistry::default();
+    // `register` hands the metric families to the registry and keeps
+    // a clone of each in the layer, so both sides see the same
+    // counters. The registry is only borrowed for the duration of the
+    // call, so it can be shared afterwards.
+    let layer = opendal::layers::PrometheusClientLayer::builder().register(&mut registry);
+    OPENDAL_METRICS
+        .set(OpendalMetrics {
+            registry: Arc::new(registry),
+            layer,
+        })
+        .is_ok()
+}
+
+/// The opendal metrics, if they were installed.
+pub fn opendal_metrics() -> Option<&'static OpendalMetrics> {
+    OPENDAL_METRICS.get()
+}
+
+/// A clone of the opendal metrics layer, to install on an operator.
+///
+/// `None` when the metrics are off — the caller then builds the
+/// operator exactly as it did before issue #157.
+pub fn opendal_metrics_layer() -> Option<opendal::layers::PrometheusClientLayer> {
+    OPENDAL_METRICS.get().map(|m| m.layer.clone())
+}
+
+/// The full Prometheus exposition: the FUSE-level metrics plus the
+/// opendal-level ones.
+pub fn exposition() -> String {
+    let mut out = global().snapshot();
+    if let Some(m) = opendal_metrics() {
+        out.push_str(&m.exposition());
+    }
+    out
+}
+
+/// Resolve the metrics backend: the explicit flag wins, then the
+/// `MNTRS_METRICS_BACKEND` environment variable (the knob for the CSI
+/// driver, which has no command line), then off.
+pub fn resolve_metrics_backend(explicit: Option<&str>) -> &'static str {
+    match explicit {
+        Some("prometheus") => "prometheus",
+        Some(_) => "none",
+        None => match std::env::var("MNTRS_METRICS_BACKEND").ok().as_deref() {
+            Some("prometheus") => "prometheus",
+            _ => "none",
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,5 +611,123 @@ mod tests {
         assert!(s.contains("fuse_request_total{op=\"read\",result=\"ok\"} 1"));
         assert!(s.contains("fuse_request_duration_microseconds_count{op=\"read\"} 1"));
         assert!(s.contains("writeback_pending 0"));
+    }
+
+    // ── issue #157: the opendal Prometheus layer ──
+
+    /// The layer records one series per (scheme, root, operation) and
+    /// counts the failures separately.
+    ///
+    /// The registry here is a local one — the process-wide registry is
+    /// shared with every other test in this binary, so a local one is
+    /// the only way to assert on exact content.
+    #[tokio::test]
+    async fn opendal_layer_records_backend_operations() {
+        let mut registry = PrometheusRegistry::default();
+        let layer = opendal::layers::PrometheusClientLayer::builder().register(&mut registry);
+        let op = opendal::Operator::new(opendal::services::Memory::default())
+            .unwrap()
+            .layer(layer);
+
+        op.write("hello.txt", "hi").await.unwrap();
+        op.stat("hello.txt").await.unwrap();
+        let _ = op.read("hello.txt").await.unwrap();
+        // A missing key: the operation still counts, and it counts as
+        // an error.
+        let _ = op.stat("missing.txt").await.unwrap_err();
+
+        let mut buf = String::new();
+        prometheus_client::encoding::text::encode(&mut buf, &registry).unwrap();
+        let text = buf;
+
+        assert!(
+            text.contains("opendal_operation_duration_seconds"),
+            "the latency histogram is missing:\n{text}"
+        );
+        assert!(
+            text.contains("opendal_operation_bytes_count"),
+            "the byte histogram is missing:\n{text}"
+        );
+        assert!(
+            text.contains("opendal_operation_errors_total"),
+            "the error counter is missing:\n{text}"
+        );
+        assert!(
+            text.contains("operation=\"write\""),
+            "the write operation is missing:\n{text}"
+        );
+        assert!(
+            text.contains("operation=\"stat\""),
+            "the stat operation is missing:\n{text}"
+        );
+        assert!(
+            text.contains("scheme=\"memory\""),
+            "the service label is missing:\n{text}"
+        );
+        // The failed stat is counted as an error — the error label is
+        // only set on the failing series.
+        assert!(
+            text.contains("error="),
+            "the failing operation carries no error label:\n{text}"
+        );
+    }
+
+    /// The process-wide exposition carries both halves: the FUSE-level
+    /// counters and opendal's backend metrics.
+    #[test]
+    fn exposition_carries_the_opendal_section() {
+        // Installing the metrics is idempotent — the first caller
+        // wins, the rest get `false`.
+        init_opendal_metrics();
+        let text = exposition();
+        assert!(
+            text.contains("fuse_request_total"),
+            "the FUSE-level metrics are missing:\n{text}"
+        );
+        assert!(
+            text.contains("opendal_operation_duration_seconds"),
+            "the opendal metrics are missing:\n{text}"
+        );
+    }
+
+    /// The explicit flag wins over the environment, and the
+    /// environment is the fallback for the callers that have no
+    /// command line (the CSI driver).
+    #[test]
+    fn resolve_metrics_backend_precedence() {
+        // The env var is process-wide, so the whole read/write dance
+        // happens under the shared test env-mutex — and the guard is
+        // dropped before the assertions, so a failure cannot poison
+        // the mutex for the other tests.
+        let (unset, from_env, explicit_none, explicit_prom) = {
+            let _g = crate::util::tests_env_mutex();
+            // SAFETY: serialized via the shared test env-mutex.
+            unsafe {
+                std::env::remove_var("MNTRS_METRICS_BACKEND");
+            }
+            let unset = resolve_metrics_backend(None);
+            // SAFETY: serialized via the shared test env-mutex.
+            unsafe {
+                std::env::set_var("MNTRS_METRICS_BACKEND", "prometheus");
+            }
+            let from_env = resolve_metrics_backend(None);
+            let explicit_none = resolve_metrics_backend(Some("none"));
+            let explicit_prom = resolve_metrics_backend(Some("prometheus"));
+            // SAFETY: serialized via the shared test env-mutex.
+            unsafe {
+                std::env::remove_var("MNTRS_METRICS_BACKEND");
+            }
+            (unset, from_env, explicit_none, explicit_prom)
+        };
+        assert_eq!(unset, "none", "no flag and no environment → off");
+        assert_eq!(
+            from_env, "prometheus",
+            "the environment is the fallback for the CSI driver"
+        );
+        assert_eq!(
+            explicit_none, "none",
+            "an explicit flag wins over the environment"
+        );
+        assert_eq!(explicit_prom, "prometheus");
     }
 }

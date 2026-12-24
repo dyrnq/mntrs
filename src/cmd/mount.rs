@@ -910,28 +910,30 @@ pub fn mount_internal(
         // saturating memory or concurrent-upload
         // pools. Operators who want serial can pass
         // `--vfs-read-chunk-streams=0` on the CLI.
-        4,         // vfs_read_chunk_streams (parallel)
-        16777216,  // vfs_prefetch_threshold (16 MiB)
-        64,        // vfs_prefetch_queue_mb
-        false,     // vfs_fast_fingerprint
-        false,     // async_read
-        false,     // vfs_refresh
-        0,         // vfs_refresh_secs (--vfs-refresh, issue #592; 0 = disabled)
-        false,     // vfs_case_insensitive
-        false,     // no_implicit_dir
-        false,     // vfs_block_norm_dupes
-        false,     // vfs_links
-        false,     // vfs_used_is_size
-        None,      // vfs_metadata_extension
-        None,      // storage_class
-        1,         // vfs_write_wait (1s)
-        1,         // vfs_read_wait (1s)
-        60,        // vfs_cache_poll_interval
-        0,         // vfs_handle_caching
-        0,         // vfs_disk_space_total_size (off)
+        4,               // vfs_read_chunk_streams (parallel)
+        16777216,        // vfs_prefetch_threshold (16 MiB)
+        64,              // vfs_prefetch_queue_mb
+        false,           // vfs_fast_fingerprint
+        false,           // async_read
+        false,           // vfs_refresh
+        0,               // vfs_refresh_secs (--vfs-refresh, issue #592; 0 = disabled)
+        false,           // vfs_case_insensitive
+        false,           // no_implicit_dir
+        false,           // vfs_block_norm_dupes
+        false,           // vfs_links
+        false,           // vfs_used_is_size
+        None,            // vfs_metadata_extension
+        None,            // storage_class
+        1,               // vfs_write_wait (1s)
+        1,               // vfs_read_wait (1s)
+        60,              // vfs_cache_poll_interval
+        0,               // vfs_handle_caching
+        0,               // vfs_disk_space_total_size (off)
         false, // vfs_read_stale_on_backend_error (CSI: never stale-on-error; data integrity > uptime)
         0, // winfsp_dispatcher_threads (CSI: driver default 8; CSI pods don't need pinned count)
         64 * 1024, // max_xattr_size (CSI: macFUSE 64 KiB cap; CSI runs on Linux so this is effectively advisory, but the warn hook is still useful for users who mirror the same flag on macOS)
+        None,      // metrics_backend (issue #157: the CSI driver has no command line, so MNTRS_METRICS_BACKEND decides)
+        None,      // metrics_file (issue #157: the CSI driver uses MNTRS_METRICS_FILE)
     )
 }
 
@@ -1111,6 +1113,104 @@ pub fn unmount_internal(mountpoint: &str) -> anyhow::Result<()> {
 pub fn pending_writebacks() -> usize {
     crate::writeback::pending_count()
 }
+
+/// Write the Prometheus exposition to `path`.
+///
+/// The file is replaced atomically — the text goes to
+/// `<path>.<pid>.tmp` first and is then renamed over the destination
+/// — so a scraper never reads a half-written exposition. Windows'
+/// `rename` refuses to replace an existing file, so the destination is
+/// removed first there; Unix renames over it atomically.
+fn write_metrics_file(path: &str, text: &str) -> std::io::Result<()> {
+    // The scratch name carries the pid so two processes (a CLI daemon
+    // and a CSI node plugin) writing the same destination cannot
+    // clobber each other's scratch file.
+    let tmp = format!("{path}.{}.tmp", std::process::id());
+    std::fs::write(&tmp, text)?;
+    #[cfg(windows)]
+    let _ = std::fs::remove_file(path);
+    std::fs::rename(&tmp, path)
+}
+
+/// Render the Prometheus exposition and hand it to its sink.
+///
+/// With a path the exposition is written to a file (the scrapeable
+/// path); without one it is logged, which is the MVP the issue
+/// describes — the metrics exist, they are just not scrapeable.
+fn emit_metrics_exposition(path: Option<&str>) {
+    let text = crate::metrics::exposition();
+    match path {
+        Some(p) => {
+            if let Err(e) = write_metrics_file(p, &text) {
+                tracing::warn!(
+                    target: "mntrs::metrics",
+                    path = %p,
+                    error = %e,
+                    "failed to write the Prometheus exposition"
+                );
+            }
+        }
+        None => {
+            tracing::info!(target: "mntrs::metrics", "prometheus exposition:\n{}", text);
+        }
+    }
+}
+
+/// Spawn the Prometheus exposition exporter (issue #157).
+///
+/// Writes the full exposition — the FUSE-level metrics from
+/// `src/metrics.rs` plus opendal's backend metrics — to `path`
+/// every `MNTRS_METRICS_INTERVAL_SECS` (default 60) seconds. The
+/// first write happens immediately so the file exists before the
+/// first interval elapses.
+///
+/// The thread stops when the daemon is asked to shut down (the same
+/// `SHUTDOWN_REQUESTED` flag the mem_cache metrics thread uses), so
+/// a unit test that constructs an adapter and drops it does not
+/// leave an orphan behind.
+fn spawn_metrics_exporter(path: Option<&str>) -> anyhow::Result<()> {
+    // One exporter per process. The CSI node plugin stages one volume
+    // per PVC, and every one of those mounts runs this code — a
+    // second thread would write the same destination.
+    static METRICS_EXPORTER_STARTED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if METRICS_EXPORTER_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Ok(());
+    }
+    let path = path.map(|p| p.to_string());
+    let interval = std::time::Duration::from_secs(
+        std::env::var("MNTRS_METRICS_INTERVAL_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(60),
+    );
+    std::thread::Builder::new()
+        .name("mntrs_metrics".into())
+        .spawn(move || {
+            let tick = std::time::Duration::from_millis(100);
+            let mut elapsed = std::time::Duration::ZERO;
+            let mut first = true;
+            loop {
+                if !first {
+                    std::thread::sleep(tick);
+                    if SHUTDOWN_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    elapsed += tick;
+                    if elapsed < interval {
+                        continue;
+                    }
+                    elapsed = std::time::Duration::ZERO;
+                }
+                first = false;
+                emit_metrics_exposition(path.as_deref());
+            }
+        })
+        .map_err(|e| anyhow!("failed to spawn the metrics exporter thread: {e}"))?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 #[allow(unused_variables)]
 #[allow(unused_imports)]
@@ -1268,6 +1368,15 @@ pub fn mount(
     // (no kernel-side truncation — WinFSP EA chunks are
     // 16 KiB-by-default but configurable per-instance).
     max_xattr_size: usize,
+    // Issue #157: the Prometheus metrics backend. `None` = "not set
+    // on the command line" — the `MNTRS_METRICS_BACKEND` environment
+    // variable decides then (the CSI driver has no command line).
+    // "prometheus" installs opendal's `PrometheusClientLayer`; "none"
+    // (the default) leaves the operator exactly as it was.
+    metrics_backend: Option<&str>,
+    // Issue #157: where to write the Prometheus exposition. `None` =
+    // log it instead of writing a file.
+    metrics_file: Option<&str>,
 ) -> Result<()> {
     // Issue #328: idempotency check at the CLI entry point.
     // When V: is already mounted (by an earlier `mntrs mount`
@@ -1328,6 +1437,20 @@ pub fn mount(
         mountpoint = %mountpoint,
         "mount: entered, about to build_operator"
     );
+    // Issue #157: install the opendal Prometheus layer BEFORE the
+    // operator is built — `apply_operator_with_client` picks the
+    // layer up from the process-wide registry. Doing it here (and
+    // not inside `build_operator`) keeps the operator builders free
+    // of a metrics parameter: the layer is process-wide, and every
+    // operator the process builds shares it.
+    let metrics_backend = crate::metrics::resolve_metrics_backend(metrics_backend);
+    if metrics_backend == "prometheus" {
+        crate::metrics::init_opendal_metrics();
+        tracing::info!(
+            target: "mntrs::metrics",
+            "opendal Prometheus metrics enabled"
+        );
+    }
     let built = rt_block_on(build_operator(storage_url, opts))?;
     let op = built.operator;
     // Plan #64 step 7: build the batched-delete WorkerConfig
@@ -1877,6 +2000,21 @@ pub fn mount(
             // inherited stdio, which is the pre-b3f85dc behavior. Worse
             // case is a hung pipe — never worse than the regression.
         }
+    }
+
+    // Issue #157: start the Prometheus exposition exporter. It is
+    // started HERE — after the daemon re-exec — so only the long-lived
+    // child writes the exposition; the parent process exits right
+    // after the child signals readiness.
+    //
+    // The destination comes from `--metrics-file`; the CSI driver
+    // (no command line) uses `MNTRS_METRICS_FILE`.
+    if metrics_backend == "prometheus" {
+        let metrics_file: Option<String> = metrics_file
+            .map(|p| p.to_string())
+            .or_else(|| std::env::var("MNTRS_METRICS_FILE").ok())
+            .filter(|p| !p.is_empty());
+        spawn_metrics_exporter(metrics_file.as_deref())?;
     }
 
     let mount_path = Path::new(mountpoint);
@@ -2836,11 +2974,57 @@ fn apply_operator_with_client(
     // the use-statement at the top of mount.rs for what
     // this surfaces. Guarded by MNTRS_OPENDAL_HTTP_LOG so
     // it doesn't run in production.
-    Ok(if std::env::var_os("MNTRS_OPENDAL_HTTP_LOG").is_some() {
+    let op = if std::env::var_os("MNTRS_OPENDAL_HTTP_LOG").is_some() {
         op.layer(LoggingLayer::default())
     } else {
         op
+    };
+    // Issue #157: the Prometheus layer is applied LAST so it is the
+    // OUTERMOST one — it wraps the concurrency limit, the retry loop
+    // and the timeout, so the latency it records is the latency the
+    // caller saw (including the wait for a concurrency slot and every
+    // retry), not the latency of the last attempt.
+    //
+    // The layer is `None` unless `--metrics-backend=prometheus` (or
+    // `MNTRS_METRICS_BACKEND=prometheus`) asked for it, so the
+    // default mount builds exactly the operator it built before.
+    Ok(match crate::metrics::opendal_metrics_layer() {
+        Some(layer) => op.layer(layer),
+        None => op,
     })
+}
+
+/// Issue #157: the operator picks the Prometheus layer up from the
+/// process-wide registry.
+///
+/// The registry is shared by every test in this binary, so the
+/// assertion is made on a series that only this test can produce: the
+/// operator is built over a directory named after the pid, and the
+/// `root` label carries that name.
+#[cfg(test)]
+mod metrics_layer_tests {
+    use super::apply_operator_with_client;
+
+    #[tokio::test]
+    async fn apply_operator_installs_the_prometheus_layer() {
+        crate::metrics::init_opendal_metrics();
+        let dir_name = format!("mntrs-metrics-layer-test-{}", std::process::id());
+        let root = std::env::temp_dir().join(&dir_name);
+        std::fs::create_dir_all(&root).unwrap();
+        let builder = opendal::services::Fs::default().root(root.to_string_lossy().as_ref());
+        let op = apply_operator_with_client(builder, reqwest::Client::new()).unwrap();
+        // A missing key: the operation still runs, and it still counts.
+        let _ = op.stat("does-not-exist").await;
+        let text = crate::metrics::exposition();
+        assert!(
+            text.contains(&dir_name),
+            "the operator did not record the stat — the Prometheus layer is missing:\n{text}"
+        );
+        assert!(
+            text.contains("operation=\"stat\""),
+            "the stat operation is missing:\n{text}"
+        );
+    }
 }
 
 /// The backend a storage URL names.

@@ -382,6 +382,30 @@ enum Commands {
         /// becomes loud at the next mount.
         #[arg(long, default_value_t = 64 * 1024)]
         max_xattr_size: usize,
+        /// Issue #157: the Prometheus metrics backend.
+        ///
+        /// - `none` (default): no opendal metrics layer. The
+        ///   operator behaves exactly as it did before.
+        /// - `prometheus`: install opendal's
+        ///   `PrometheusClientLayer`, which records per-operation
+        ///   latency, byte counts and error counters for every
+        ///   backend call (labels: scheme, namespace, root,
+        ///   operation, error, status code).
+        ///
+        /// The metrics are exported in the Prometheus text format
+        /// together with the FUSE-level counters — to the file named
+        /// by `--metrics-file`, or to the log when no file is given.
+        /// `MNTRS_METRICS_BACKEND` is the equivalent knob for the
+        /// CSI driver, which has no command line; an explicit flag
+        /// always wins over the environment.
+        #[arg(long, value_name = "BACKEND", value_parser = ["none", "prometheus"])]
+        metrics_backend: Option<String>,
+        /// Issue #157: write the Prometheus exposition to this file
+        /// (replaced atomically on every refresh). Without it the
+        /// exposition is written to the log instead. The refresh
+        /// interval is `MNTRS_METRICS_INTERVAL_SECS` (default 60).
+        #[arg(long, value_name = "PATH")]
+        metrics_file: Option<String>,
         /// macOS: volume name shown in Finder sidebar / `diskutil list`.
         /// Default (when unset): `mntrs-<basename(mountpoint)>`, truncated
         /// to 64 chars (macFUSE hard limit). Ignored on Linux/Windows.
@@ -650,6 +674,8 @@ fn main() -> anyhow::Result<()> {
             slow_statfs,
             _no_slow_statfs,
             max_xattr_size,
+            metrics_backend,
+            metrics_file,
             volume_name,
             finder_local,
             _no_finder_local,
@@ -867,6 +893,8 @@ fn main() -> anyhow::Result<()> {
                 vfs_read_stale_on_backend_error,
                 winfsp_dispatcher_threads,
                 max_xattr_size,
+                metrics_backend.as_deref(),
+                metrics_file.as_deref(),
             )?;
         }
         Commands::Unmount { target } => {

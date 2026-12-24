@@ -31,7 +31,14 @@ reqwest = { version = "0.13.4", default-features = false, features = ["rustls", 
 # default but its upgrade guide says a future release will drop it
 # from the default feature set — pin it explicitly so we don't lose
 # directory stat on a future bump.
-opendal = { version = "0.60", features = ["auto-simulate", "services-s3", "services-gcs", "services-azblob", "services-hdfs-native", "services-webhdfs", "services-oss", "services-cos", "services-obs", "services-b2", "services-vercel-blob", "services-aliyun-drive", "services-fs", "services-memory", "services-webdav"] }
+opendal = { version = "0.60", features = ["auto-simulate", "services-s3", "services-gcs", "services-azblob", "services-hdfs-native", "services-webhdfs", "services-oss", "services-cos", "services-obs", "services-b2", "services-vercel-blob", "services-aliyun-drive", "services-fs", "services-memory", "services-webdav", "layers-prometheus-client"] }
+# The registry opendal's `PrometheusClientLayer` writes into (issue
+# #157). The layer and the registry have to be the *same* crate
+# instance — the layer hands out `prometheus_client` metric handles and
+# the registry renders them — so the version here has to track the one
+# `opendal-layer-prometheus-client` depends on. `cargo update -p
+# prometheus-client` alone would break the build; bump both together.
+prometheus-client = "0.26"
 # Reqwest-based HTTP transport for opendal 0.58.1+ (RFC #7740
 # provider model). `HttpClientLayer` was removed in 0.58; the
 # transport is now installed via
