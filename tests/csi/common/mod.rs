@@ -21,10 +21,22 @@
 #![allow(clippy::zombie_processes)]
 
 use std::ffi::OsStr;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+/// Whether `path` is a Unix domain socket.
+///
+/// Stronger than "the path exists": a driver that created a regular
+/// file there would pass an `exists()` check and still not be
+/// listening on anything.
+pub fn is_socket(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_socket())
+        .unwrap_or(false)
+}
 
 /// Environment variable that pins the path of the `mntrs-csi` binary.
 ///
@@ -179,6 +191,20 @@ impl CsiServer {
     /// Path of the Unix socket the server is listening on.
     pub fn socket(&self) -> &Path {
         &self.socket
+    }
+
+    /// Whether the server process is still running.
+    ///
+    /// `try_wait` reaps the child if it has already exited, so this is
+    /// a one-shot answer: a `false` here means the driver died instead
+    /// of serving.
+    ///
+    /// Only the `csi_full_integration_test` target asserts on it; the
+    /// attribute keeps the sibling target warning-free (CI builds
+    /// with `-D warnings`).
+    #[allow(dead_code)]
+    pub fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
     }
 }
 

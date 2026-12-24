@@ -5,14 +5,19 @@
 //!
 //! The repository has 26 CSI RPCs and, until now, **zero**
 //! protocol-level assertions. `tests/csi/csi_integration_test.rs` and
-//! `tests/csi/csi_full_integration_test.rs` promised RPC coverage in
-//! their names and their doc comments ("Hits the Unix-socket gRPC
-//! endpoint", "Runs through Identity/Controller/Node gRPC calls"),
-//! but their bodies only ever asserted that the socket file exists:
+//! `tests/csi/csi_full_integration_test.rs` used to promise RPC
+//! coverage in their names and their doc comments ("Hits the
+//! Unix-socket gRPC endpoint", "Runs through Identity/Controller/Node
+//! gRPC calls"), but their bodies only ever asserted that the socket
+//! file exists:
 //!
 //! ```text
 //! assert!(Path::new(&socket).exists(), "CSI socket should exist");
 //! ```
+//!
+//! Those two targets are now honest about what they check — that the
+//! driver *binary* starts and keeps serving. The RPC-level
+//! assertions are here.
 //!
 //! The reason was structural: the root crate had no `tonic` / `prost`
 //! dependency, so it could not construct a CSI client at all. This
