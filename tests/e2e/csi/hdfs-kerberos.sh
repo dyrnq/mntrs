@@ -480,6 +480,58 @@ ${KUBECTL} -n "${HDFS_NAMESPACE}" exec hdfs -- /opt/hadoop/bin/hdfs dfs -chmod 6
 ${KUBECTL} -n "${HDFS_NAMESPACE}" exec hdfs -- /opt/hadoop/bin/hdfs dfs -ls /test/ 2>/dev/null
 log "  test data ready"
 
+# ---------- out-of-band backend probe (issue #706) ----------
+# The rebuild phase has to prove the data actually landed in the
+# BACKEND before it may claim "the data persisted across pod
+# recreation". The pod only ever sees the FUSE mount, and the
+# nodeplugin keeps a node-local cache under
+# $MNTRS_CACHE_DIR/<encoded volume id> — a pod that reads the right
+# bytes out of that cache proves nothing about the backend (that is
+# exactly how the phase could pass without anything being persisted).
+#
+# This hook reads the object straight out of HDFS — through the HDFS
+# Pod's own client, i.e. bypassing the FUSE mount and the node-local
+# cache — and prints the md5 of the bytes the BACKEND holds. It prints
+# NOTHING when the object cannot be read (missing, or a failed read):
+# the core reads that as "not there yet" and keeps polling.
+#
+# The volume root is the HDFS root (STORAGE_URL carries no prefix), so
+# the in-pod path /data/<name> maps to the HDFS path /<name>.
+csi_e2e_backend_object_md5() {
+    local in_pod_path="${1:-}"
+    local name tmp
+    [ -n "${in_pod_path}" ] || return 0
+
+    name="${in_pod_path#/data/}"
+    case "${name}" in
+        /*|"") return 0 ;;    # not under the mount point
+    esac
+    name="${name#/}"
+
+    tmp="$(mktemp)"
+    # kinit first: the ticket can expire, and a failed kinit makes
+    # every HDFS call fail with "GSS initiate failed" — which would
+    # look exactly like "the object is missing".
+    if ! ${KUBECTL} -n "${HDFS_NAMESPACE}" exec hdfs -- \
+            /usr/bin/kinit -kt /etc/hadoop/hdfs.keytab "${HDFS_PRINCIPAL}" >/dev/null 2>&1; then
+        rm -f "${tmp}"
+        return 0
+    fi
+    if ! ${KUBECTL} -n "${HDFS_NAMESPACE}" exec hdfs -- \
+            /opt/hadoop/bin/hdfs dfs -cat "/${name}" >"${tmp}" 2>/dev/null; then
+        rm -f "${tmp}"
+        return 0
+    fi
+    # Only a non-empty object counts: an empty (or half-written) one is
+    # not the data pod 1 wrote, and the core would (correctly) keep
+    # polling instead of accepting a truncated upload.
+    if [ -s "${tmp}" ]; then
+        md5sum "${tmp}" | awk '{print $1}'
+    fi
+    rm -f "${tmp}"
+    return 0
+}
+
 # ---------- 4. create PV + PVC + test pod ----------
 log "[4/10] creating Kerberos PV + PVC + test pod..."
 

@@ -60,15 +60,31 @@
 #   E2E_WRITE_TEXT         the marker the write test writes
 #   E2E_LS_NEEDLE          the marker the listing assertion looks for
 #
-# A driver may also define two optional hooks. Both are looked up at the
-# moment they are needed (at cleanup time / at deploy time), so they can
-# be defined either before or after this file is sourced:
+# A driver may also define three optional hooks. All of them are looked
+# up at the moment they are needed (at cleanup time / at deploy time /
+# in the rebuild phase), so they can be defined either before or after
+# this file is sourced:
 #
 #   csi_e2e_cleanup_backend()        the driver's own resources (e.g.
 #                                    the MinIO job + namespace)
 #   csi_e2e_deploy_driver_extra()    the driver's extra deploy
 #                                    injection (e.g. the kerberos
 #                                    initContainers + RBAC)
+#   csi_e2e_backend_object_md5()     the driver's out-of-band read of
+#                                    one object: prints the md5 of the
+#                                    object's bytes as the BACKEND sees
+#                                    them (bypassing the FUSE mount and
+#                                    the node-local cache), and prints
+#                                    nothing when the backend has no
+#                                    such object. The pod-rebuild
+#                                    phase polls it to wait for the
+#                                    data to actually reach the
+#                                    backend instead of sleeping a
+#                                    fixed 10 s (issue #706). A driver
+#                                    that cannot read its backend out
+#                                    of band simply does not define it
+#                                    — the phase then keeps the fixed
+#                                    wait.
 #
 # Exit codes:
 #   0  success
@@ -601,6 +617,12 @@ csi_e2e_assert_dynamic_pv_basic() {
 # without rebuilding the StorageClass / PV.
 csi_e2e_run_rebuild_phase() {
     local orig_md5 pod_phase pvc_phase new_md5 i
+    local backend_md5 wait_deadline wait_secs
+    # 1 when the driver could read the backend out of band AND the
+    # backend was confirmed to hold exactly the bytes pod 1 wrote. It
+    # changes the diagnosis of a later md5 mismatch (step 7): the
+    # writeback leg is then known to be good.
+    local backend_verified=0
 
     # 1. Write 1 MiB random data and capture its md5 inside pod 1.
     orig_md5=$(${KUBECTL} -n "${E2E_NAMESPACE}" exec "${DYN_POD_NAME}" -- \
@@ -609,14 +631,61 @@ csi_e2e_run_rebuild_phase() {
     [[ -n "${orig_md5}" ]] || fail "could not capture original md5 of /data/_ci_persist.bin"
     log "  original md5 (pod 1): ${orig_md5}"
 
-    # 2. Wait for the FUSE writeback queue to flush. Default
-    #    --vfs-write-back is 5s, so 10s is a safe upper bound.
-    #    Without this wait, pod 2 may mount before the data has
-    #    been uploaded, and the readback fails for the wrong
-    #    reason (writeback hasn't happened yet) rather than the
-    #    right reason (CSI driver is broken).
-    log "  waiting 10s for writeback queue to flush..."
-    sleep 10
+    # 2. Wait until the data has actually landed in the BACKEND.
+    #
+    #    The old code slept a fixed 10 s ("--vfs-write-back defaults
+    #    to 5 s, so 10 s is a safe upper bound"). That is a guess, and
+    #    a guess that fails in two different ways (issue #706):
+    #
+    #      * the upload takes longer than 10 s under load → the phase
+    #        reports an md5 mismatch that says nothing about which leg
+    #        broke (the data was merely late, not lost);
+    #      * the data never reaches the backend at all, but pod 2
+    #        still reads the RIGHT bytes — from the node-local cache
+    #        the nodeplugin keeps under $MNTRS_CACHE_DIR/<encoded
+    #        volume id> (same volume id + same node = same cache
+    #        dir) → the phase passes without proving anything about
+    #        persistence.
+    #
+    #    When the driver can read the backend out of band, we poll the
+    #    backend until it holds exactly the bytes pod 1 wrote. That
+    #    makes the wait self-terminating (no fixed guess), and turns
+    #    the failure into a diagnosis: "the backend never got the
+    #    object" (upload lost / truncated) is a different bug from
+    #    "the backend has it but pod 2 read something else" (FUSE /
+    #    cache / publish).
+    #
+    #    Drivers without an out-of-band reader keep the old fixed wait.
+    if declare -F csi_e2e_backend_object_md5 >/dev/null 2>&1; then
+        wait_secs="${E2E_BACKEND_WAIT_SECONDS:-60}"
+        wait_deadline=$(( $(date +%s) + wait_secs ))
+        log "  waiting up to ${wait_secs}s for the object to land in the backend..."
+        while :; do
+            # `|| true`: the hook is a probe, not an assertion — a driver
+            # whose probe fails (missing object, unreadable backend)
+            # must report "not there yet" rather than abort the phase.
+            backend_md5="$(csi_e2e_backend_object_md5 "/data/_ci_persist.bin" || true)"
+            if [[ "${backend_md5}" == "${orig_md5}" ]]; then
+                backend_verified=1
+                log "  the backend holds the object (md5 ${backend_md5})"
+                break
+            fi
+            if [[ "$(date +%s)" -ge "${wait_deadline}" ]]; then
+                if [[ -z "${backend_md5}" ]]; then
+                    fail "the object never appeared in the backend within ${wait_secs}s \
+(the backend probe found nothing; pod 1 md5: ${orig_md5}) — \
+the writeback did not complete: the data was never persisted"
+                fi
+                fail "the backend holds a DIFFERENT object than pod 1 wrote, after ${wait_secs}s \
+(backend md5: ${backend_md5}, pod 1 md5: ${orig_md5}) — \
+the upload was truncated or corrupted: the data was not persisted intact"
+            fi
+            sleep 3
+        done
+    else
+        log "  waiting 10s for writeback queue to flush..."
+        sleep 10
+    fi
 
     # 3. Delete the pod (keep PVC + PV). The dynamic provision
     #    SC has reclaimPolicy=Delete, but that only fires on
@@ -654,8 +723,16 @@ csi_e2e_run_rebuild_phase() {
     new_md5=$(${KUBECTL} -n "${E2E_NAMESPACE}" exec "${DYN_POD_NAME_2}" -- \
         md5sum /data/_ci_persist.bin | awk '{print $1}')
     log "  new md5 (pod 2): ${new_md5}"
-    [[ "${new_md5}" == "${orig_md5}" ]] || \
+    if [[ "${new_md5}" != "${orig_md5}" ]]; then
+        if [[ "${backend_verified}" == "1" ]]; then
+            # The backend was read out of band and DID hold exactly the
+            # bytes pod 1 wrote, before pod 1 was deleted. So the
+            # writeback was not the broken leg — pod 2 read something
+            # else, i.e. the publish / FUSE / node-local-cache leg.
+            fail "md5 mismatch after pod rebuild: ${orig_md5} != ${new_md5} — the BACKEND was verified to hold the object before pod 1 was deleted, so the writeback leg is not the broken one; pod 2 read different bytes (publish / FUSE / node-local-cache leg)"
+        fi
         fail "md5 mismatch after pod rebuild: ${orig_md5} != ${new_md5} (data NOT persisted across pod recreation)"
+    fi
 
     pass "  data persisted across pod rebuild (md5 match)"
 
