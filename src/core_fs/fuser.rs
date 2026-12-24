@@ -61,6 +61,9 @@ pub(crate) fn io_err_to_fuse_errno(e: std::io::Error) -> Errno {
         std::io::ErrorKind::TimedOut => Errno::ETIMEDOUT,
         std::io::ErrorKind::Interrupted => Errno::EINTR,
         std::io::ErrorKind::Unsupported => Errno::ENOSYS,
+        // Issue #724: the CAS delete reports "the object changed
+        // since you looked at it" as a retryable condition.
+        std::io::ErrorKind::WouldBlock => Errno::EAGAIN,
         _ => {
             let code = e.raw_os_error().unwrap_or(0);
             if code > 0 {

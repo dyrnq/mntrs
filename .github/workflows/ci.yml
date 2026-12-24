@@ -226,6 +226,7 @@ jobs:
             mount_internal_test
             o_append_fuse_notifier_test
             platform_test
+            s3_cas_delete_test
             refresh_interval_test
             symlinks_index_test
             vfs_test

@@ -649,6 +649,11 @@ pub fn opendal_to_io_error(e: &opendal::Error, op: &str) -> std::io::Error {
         ErrorKind::Unsupported => IoKind::Unsupported,
         // New: map rate limiting and auth errors explicitly
         ErrorKind::RateLimited => IoKind::WouldBlock,
+        // Issue #724: a conditional delete whose precondition
+        // didn't hold. "The object changed under you" is a
+        // retryable condition, not a hard failure — EAGAIN is
+        // what POSIX uses for it.
+        ErrorKind::ConditionNotMatch => IoKind::WouldBlock,
         _ => IoKind::Other,
     };
     std::io::Error::new(kind, format!("{op} failed: {e}"))

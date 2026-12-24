@@ -70,6 +70,13 @@ pub const CACHE_BLOCK_SIZE: u64 = 8 * 1024 * 1024;
 ///     we've only ever read remotely (no local writes
 ///     yet); `Some` after the first write or after a
 ///     create / mkdir.
+///   * `etag` — issue #724: the backend entity tag (ETag) of
+///     the generation we last observed, when the backend
+///     reports one. It names *which* generation of the object
+///     the caller saw, so `unlink` can ask the backend to
+///     delete exactly that generation instead of whatever
+///     happens to be there now. `None` means "we don't know"
+///     → the delete stays unconditional.
 #[derive(Clone, Debug)]
 pub struct InodeEntry {
     // Issue #520: `Arc<str>` so the per-op `path.clone()` in
@@ -81,6 +88,17 @@ pub struct InodeEntry {
     pub kind: FileType,
     pub size: u64,
     pub mtime: Option<SystemTime>,
+    /// Issue #724: the ETag of the object generation this
+    /// inode last saw. S3 reports one on every HEAD; the
+    /// memory / HDFS backends don't, and `None` there means
+    /// "no conditional delete available".
+    ///
+    /// The value goes stale as soon as *anything* writes the
+    /// object — including mntrs itself. Every local mutation
+    /// therefore clears it (see `clear_inode_etag`), so a
+    /// recorded-but-stale etag can never cause a spurious
+    /// conflict for a file we wrote ourselves.
+    pub etag: Option<std::sync::Arc<str>>,
 }
 
 /// File metadata returned by [`MntrsFs::stat_op`]. Issue #224
@@ -104,6 +122,54 @@ pub struct FileStat {
     pub kind: FileType,
     pub size: u64,
     pub mtime: Option<SystemTime>,
+}
+
+/// Issue #724: the result of a backend stat, carrying the
+/// backend's entity tag (ETag) alongside the usual attributes.
+///
+/// The ETag names *which generation* of the object the stat
+/// observed. Keeping it next to the stat is what lets `unlink`
+/// ask the backend to delete exactly that generation (S3's
+/// `If-Match` on `DeleteObject`) instead of whatever happens to
+/// be at the path when the delete lands.
+///
+/// `etag` is `None` for backends that don't report one (memory,
+/// HDFS, …) and for the implicit-directory fallback — both mean
+/// "no conditional delete possible", never "the etag is empty".
+#[derive(Debug, Clone)]
+pub struct StatOutcome {
+    pub stat: FileStat,
+    pub etag: Option<std::sync::Arc<str>>,
+}
+
+/// Issue #724: what the backend says about the *current*
+/// generation of an object, as seen by the CAS pre-delete probe.
+#[derive(Debug, Clone)]
+pub enum BackendEtag {
+    /// The object exists and the backend reports an ETag.
+    Present(std::sync::Arc<str>),
+    /// The object does not exist.
+    Gone,
+    /// The object exists but the backend reports no ETag (so no
+    /// comparison is possible).
+    NoEtag,
+    /// The probe itself failed — we don't know.
+    Unknown,
+}
+
+/// Issue #724: the outcome of a conditional delete.
+#[derive(Debug)]
+pub enum CasDelete {
+    /// The object was deleted (the generation matched).
+    Deleted,
+    /// The generation didn't match — the object was replaced
+    /// since the caller observed it.
+    Conflict,
+    /// The backend doesn't support the conditional delete after
+    /// all — fall back to the plain delete.
+    Unsupported,
+    /// The delete failed for an unrelated reason.
+    Failed(std::io::Error),
 }
 
 /// One entry in the LRU eviction heap in [`MntrsFs::evict_if_needed`].
@@ -2325,6 +2391,9 @@ impl MntrsFs {
                 kind,
                 size,
                 mtime: None,
+                // Issue #724: no generation observed yet. The
+                // ETag is filled in by the first cold stat.
+                etag: None,
             });
         // Maintain the path→ino reverse map (stat phase 2
         // — `find_ino_by_path` is on the hot stat path).
@@ -2373,6 +2442,9 @@ impl MntrsFs {
                 kind,
                 size,
                 mtime: Some(mtime),
+                // Issue #724: no generation observed yet. The
+                // ETag is filled in by the first cold stat.
+                etag: None,
             });
         // Same reverse-map maintenance as `alloc_ino`.
         self.path_to_ino.insert(path.to_string(), ino);
@@ -2576,16 +2648,15 @@ impl MntrsFs {
         })
     }
 
-    /// Issue #519: async variant of [`Self::stat_op`] used by the
-    /// parallel snapshot-miss path in
-    /// [`Self::batch_lookup_from_dir_cache`]. Splits the sync
-    /// `stat_op` into an async core (so multiple miss names can
-    /// share one `rt().block_on` boundary and overlap on the
-    /// tokio runtime) and a thin sync wrapper (so the existing
-    /// single-name call sites are unchanged). Behavior is
-    /// identical: same `attr_cache` TTL semantics, same NotFound
-    /// → implicit-dir fallback, same NotFound caching policy.
-    async fn stat_op_async(&self, path: &str) -> Option<FileStat> {
+    /// Issue #724: async variant of [`Self::stat_op`] that also
+    /// surfaces the backend's ETag.
+    ///
+    /// This is the real body of the stat path (formerly
+    /// `stat_op_async`); [`Self::stat_op_async`] is now a thin
+    /// wrapper that drops the ETag for the call sites that don't
+    /// need it. The ETag is recorded on the inode as a side
+    /// effect so `unlink` can later send it as `If-Match`.
+    async fn stat_op_etag_async(&self, path: &str) -> Option<StatOutcome> {
         // vfs_refresh (issue #210): skip the attr_cache and
         // always fetch fresh backend metadata. The inodes
         // entry is unchanged — locally-written files still
@@ -2596,10 +2667,18 @@ impl MntrsFs {
         {
             let (kind, size, mtime, ts) = entry.value();
             if ts.elapsed() < self.stat_cache_ttl {
-                return Some(FileStat {
-                    kind: *kind,
-                    size: *size,
-                    mtime: *mtime,
+                return Some(StatOutcome {
+                    stat: FileStat {
+                        kind: *kind,
+                        size: *size,
+                        mtime: *mtime,
+                    },
+                    // Issue #724: a cached stat carries no fresh
+                    // ETag. The inode keeps whatever ETag a
+                    // previous cold stat recorded — that is the
+                    // generation the caller observed, which is
+                    // exactly what the CAS delete must target.
+                    etag: None,
                 });
             }
         }
@@ -2648,10 +2727,13 @@ impl MntrsFs {
             {
                 let (kind, size, mtime, ts) = entry.value();
                 if ts.elapsed() < self.stat_cache_ttl {
-                    return Some(FileStat {
-                        kind: *kind,
-                        size: *size,
-                        mtime: *mtime,
+                    return Some(StatOutcome {
+                        stat: FileStat {
+                            kind: *kind,
+                            size: *size,
+                            mtime: *mtime,
+                        },
+                        etag: None,
                     });
                 }
             }
@@ -2674,7 +2756,7 @@ impl MntrsFs {
         {
             *self.stat_backend_calls.lock().unwrap() += 1;
         }
-        let result: Option<FileStat> = async {
+        let result: Option<StatOutcome> = async {
             let op = self.op.clone();
             let p = path.to_string();
             match op.stat(&p).await {
@@ -2693,10 +2775,23 @@ impl MntrsFs {
                     } else {
                         None
                     };
-                    Some(FileStat {
-                        kind,
-                        size: meta.content_length(),
-                        mtime,
+                    // Issue #724: keep the entity tag as-is.
+                    // opendal's S3 parser preserves the ETag's
+                    // surrounding double quotes (RFC 9110
+                    // entity-tag form), which is exactly what
+                    // S3's `If-Match` header expects — so the
+                    // value goes on the wire verbatim.
+                    let etag = meta
+                        .etag()
+                        .filter(|e| !e.is_empty())
+                        .map(std::sync::Arc::from);
+                    Some(StatOutcome {
+                        stat: FileStat {
+                            kind,
+                            size: meta.content_length(),
+                            mtime,
+                        },
+                        etag,
                     })
                 }
                 Err(e) if e.kind() == opendal::ErrorKind::NotFound => {
@@ -2722,10 +2817,15 @@ impl MntrsFs {
                     if let Ok(mut l) = op2.lister(&p2).await
                         && l.next().await.is_some()
                     {
-                        return Some(FileStat {
-                            kind: FileType::Directory,
-                            size: 4096,
-                            mtime: None,
+                        return Some(StatOutcome {
+                            stat: FileStat {
+                                kind: FileType::Directory,
+                                size: 4096,
+                                mtime: None,
+                            },
+                            // A directory prefix has no
+                            // single generation to name.
+                            etag: None,
                         });
                     }
                     None
@@ -2757,11 +2857,25 @@ impl MntrsFs {
             }
         }
         .await;
-        if let Some(FileStat { kind, size, mtime }) = &result {
+        if let Some(StatOutcome {
+            stat: FileStat { kind, size, mtime },
+            ..
+        }) = &result
+        {
             self.attr_cache.insert(
                 path.to_string(),
                 (*kind, *size, *mtime, std::time::Instant::now()),
             );
+        }
+        // Issue #724: record the ETag on the inode so `unlink`
+        // can turn the delete into a compare-and-swap against
+        // the generation we just observed. Best-effort: the
+        // inode may not exist yet (first lookup allocates it
+        // *after* this stat — `lookup_async` sets the ETag
+        // there), and a path with no inode has nothing to
+        // attach the ETag to.
+        if let Some(etag) = result.as_ref().and_then(|o| o.etag.as_ref()) {
+            self.record_etag_on_inode(path, etag);
         }
         // Wake any followers waiting on our Notify, then remove
         // the entry so subsequent uncached calls don't see a
@@ -2772,11 +2886,143 @@ impl MntrsFs {
         result
     }
 
+    /// Issue #724: async stat that also reports the backend's
+    /// ETag. [`Self::stat_op_async`] is the same call without
+    /// the ETag — kept for the call sites that only need the
+    /// attributes.
+    async fn stat_op_async(&self, path: &str) -> Option<FileStat> {
+        self.stat_op_etag_async(path).await.map(|o| o.stat)
+    }
+
     /// Sync wrapper for [`Self::stat_op_async`]. Single-name
     /// call sites (most of the codebase) keep using the sync
     /// `stat_op` signature unchanged.
     fn stat_op(&self, path: &str) -> Option<FileStat> {
         rt().block_on(self.stat_op_async(path))
+    }
+
+    // ── Issue #724: ETag bookkeeping ────────────────────────────
+    //
+    // The ETag names the *generation* of the object a stat
+    // observed. `unlink` uses it to turn the delete into a
+    // compare-and-swap: "delete the object I saw, not whatever
+    // replaced it in the meantime".
+    //
+    // Two rules keep the bookkeeping honest:
+    //
+    //   1. An ETag is only ever recorded from a *cold* backend
+    //      stat. A cached stat (attr_cache hit) carries no
+    //      fresh ETag, so the previously recorded one survives —
+    //      which is right: it still names the generation the
+    //      caller observed.
+    //
+    //   2. Every local mutation of the path clears it. A stale
+    //      ETag would make the `unlink` of a file *we* just
+    //      wrote report a bogus conflict, because our own
+    //      upload changed the object's generation.
+
+    /// Attach `etag` to the inode registered for `path`.
+    ///
+    /// No-op when the path has no inode yet — `lookup_async`
+    /// allocates the inode *after* the stat, so it sets the
+    /// ETag there instead.
+    fn record_etag_on_inode(&self, path: &str, etag: &str) {
+        let Some(ino) = self.path_to_ino.get(path).map(|r| *r.value()) else {
+            return;
+        };
+        self.set_inode_etag(ino, etag);
+    }
+
+    /// Set the ETag of the inode `ino`.
+    fn set_inode_etag(&self, ino: u64, etag: &str) {
+        if let Some(mut entry) = self.inodes.get_mut(&ino) {
+            entry.etag = Some(std::sync::Arc::from(etag));
+        }
+    }
+
+    /// Drop the ETag recorded for the inode registered under
+    /// `path`. Called by every local mutation of the path.
+    fn clear_inode_etag(&self, path: &str) {
+        let Some(ino) = self.path_to_ino.get(path).map(|r| *r.value()) else {
+            return;
+        };
+        if let Some(mut entry) = self.inodes.get_mut(&ino) {
+            entry.etag = None;
+        }
+    }
+
+    /// The ETag recorded for the inode registered under `path`,
+    /// if any.
+    fn inode_etag(&self, path: &str) -> Option<std::sync::Arc<str>> {
+        let ino = self.path_to_ino.get(path).map(|r| *r.value())?;
+        let entry = self.inodes.get(&ino)?;
+        entry.etag.clone()
+    }
+
+    /// Whether the backend advertises opendal's conditional
+    /// delete (`DeleteOptions::if_match`).
+    ///
+    /// Only S3 does today. Every other backend keeps the plain
+    /// unconditional delete — the conditional path is skipped
+    /// entirely, so those backends behave exactly as before.
+    fn supports_cas_delete(&self) -> bool {
+        self.op.info().capability().delete_with_if_match()
+    }
+
+    /// Read the backend's current ETag for `path` *without*
+    /// touching the recorded ETag or the attribute cache.
+    ///
+    /// This is the pre-delete probe of the CAS path: it answers
+    /// "is the object still the generation the caller saw?".
+    async fn backend_etag(&self, path: &str) -> BackendEtag {
+        match self.op.stat(path).await {
+            Ok(meta) => match meta.etag().filter(|e| !e.is_empty()) {
+                Some(etag) => BackendEtag::Present(std::sync::Arc::from(etag)),
+                None => BackendEtag::NoEtag,
+            },
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => BackendEtag::Gone,
+            Err(e) => {
+                // The probe itself failed (network, auth, …). We
+                // can't tell what the current generation is, so we
+                // don't invent a conflict — the caller falls back
+                // to the plain delete, exactly as before #724.
+                tracing::debug!(
+                    path = %path,
+                    error = %e,
+                    "unlink: CAS pre-check probe failed; falling back to an \
+                     unconditional delete (issue #724)"
+                );
+                BackendEtag::Unknown
+            }
+        }
+    }
+
+    /// Issue #724: issue the conditional delete.
+    ///
+    /// The ETag goes on the wire verbatim — opendal's S3 parser
+    /// keeps the entity tag's double quotes, which is the form
+    /// S3's `If-Match` header expects.
+    async fn conditional_delete(&self, path: &str, etag: &str) -> CasDelete {
+        let op = self.op.clone();
+        match op.delete_with(path).if_match(etag).await {
+            Ok(()) => CasDelete::Deleted,
+            Err(e) if e.kind() == opendal::ErrorKind::ConditionNotMatch => CasDelete::Conflict,
+            Err(e) if e.kind() == opendal::ErrorKind::Unsupported => CasDelete::Unsupported,
+            Err(e) => CasDelete::Failed(opendal_to_io_error(&e, "unlink")),
+        }
+    }
+
+    /// The plain (unconditional) backend delete — today's
+    /// behaviour, factored out so the CAS path can fall back to
+    /// it.
+    fn plain_delete(&self, path: &str) -> std::io::Result<()> {
+        if let Some(rx) = self.enqueue_backend_delete(path) {
+            self.delete_tombstones.insert(path.to_string());
+            drop(rx);
+            Ok(())
+        } else {
+            crate::rt().block_on(self.delete_backend_strict(path, "unlink"))
+        }
     }
 
     fn list_op(&self, path: &str) -> Result<Vec<ListOpRow>, opendal::Error> {
@@ -3940,11 +4186,20 @@ impl MntrsFs {
         // batch_lookup_from_dir_cache: parallel misses now
         // share one `rt().block_on` boundary instead of
         // blocking the runtime serially.
-        let (kind, size, mtime) = if let Some(FileStat {
-            kind: k,
-            size: s,
-            mtime: m,
-        }) = self.stat_op_async(&full_path).await
+        //
+        // Issue #724: the etag-aware variant is used here so the
+        // lookup also learns *which generation* of the object the
+        // caller is looking at. That generation is what a later
+        // `unlink` compares against.
+        let (kind, size, mtime, lookup_etag) = if let Some(StatOutcome {
+            stat:
+                FileStat {
+                    kind: k,
+                    size: s,
+                    mtime: m,
+                },
+            etag,
+        }) = self.stat_op_etag_async(&full_path).await
         {
             let cpath = crate::write_buffer_path(&self.cache_dir, &full_path);
             let cache_size = std::fs::metadata(&cpath).map(|m| m.len()).unwrap_or(0);
@@ -3994,7 +4249,7 @@ impl MntrsFs {
                     self.dir_cache.remove(&parent_canon);
                 }
             }
-            (k, s.max(cache_size), m)
+            (k, s.max(cache_size), m, etag)
         } else {
             // HDFS implicit-directory fix: when `stat_op` returns NotFound
             // (opendal hdfs-native: a directory that has no explicit INode
@@ -4048,13 +4303,13 @@ impl MntrsFs {
                     let cache_size = std::fs::metadata(&cpath).map(|m| m.len()).unwrap_or(0);
                     size.max(cache_size)
                 };
-                (kind, s, Some(mtime))
+                (kind, s, Some(mtime), None)
             } else {
                 let cpath = crate::write_buffer_path(&self.cache_dir, &full_path);
                 match std::fs::metadata(&cpath) {
                     Ok(meta) => {
                         let mt = meta.modified().ok();
-                        (FileType::RegularFile, meta.len(), mt)
+                        (FileType::RegularFile, meta.len(), mt, None)
                     }
                     Err(_) => {
                         return Err(std::io::Error::new(
@@ -4088,6 +4343,18 @@ impl MntrsFs {
                 mtime.unwrap_or_else(SystemTime::now),
             )
         });
+        // Issue #724: attach the observed generation to the
+        // inode. The inode is allocated *after* the stat above,
+        // so `stat_op_etag_async`'s own side effect (which
+        // records the ETag on an existing inode) could not have
+        // fired for a first-time lookup.
+        //
+        // Only a fresh observation is attached: a cached stat
+        // reports no ETag, and the previously recorded one still
+        // names the generation the caller observed.
+        if let Some(etag) = lookup_etag.as_ref() {
+            self.set_inode_etag(ino, etag);
+        }
         // Bug 33: kernel will store this entry under
         // its own dentry cache and ref-count it; mirror
         // by bumping our per-ino lookup_count.
@@ -4229,6 +4496,7 @@ impl CoreFilesystem for MntrsFs {
             kind,
             size: inodes_size,
             mtime: inodes_mtime,
+            etag: _,
         }) = self.resolve(ino)
         {
             // Plan #64 step 10: tombstone filter for getattr.
@@ -4374,6 +4642,11 @@ impl CoreFilesystem for MntrsFs {
                     // below with `SystemTime::now()`).
                     self.inodes.entry(ino).and_modify(|v| {
                         v.size = s;
+                        // Issue #724: a truncate replaces the
+                        // object once the writeback lands, so the
+                        // recorded generation is no longer the one
+                        // the caller sees.
+                        v.etag = None;
                     });
                     // Bug 25 (truncate-vs-async-write race):
                     // there's no lock between the inodes
@@ -6079,12 +6352,18 @@ impl CoreFilesystem for MntrsFs {
                         v.size = end;
                     }
                     v.mtime = Some(write_mtime);
+                    // Issue #724: a local write invalidates the
+                    // recorded generation — our own upload will
+                    // replace the object, so the old ETag no
+                    // longer names what the caller sees.
+                    v.etag = None;
                 })
                 .or_insert_with(|| InodeEntry {
                     path: Arc::from(path.as_str()),
                     kind: FileType::RegularFile,
                     size: end,
                     mtime: Some(write_mtime),
+                    etag: None,
                 });
         }
         {
@@ -7197,6 +7476,13 @@ impl CoreFilesystem for MntrsFs {
         // someone refactors mtime back to Option.
         let now = SystemTime::now();
         let ino = self.alloc_ino_with_mtime(&full_path, kind, size, mtime.unwrap_or(now));
+        // Issue #724: `create` replaces whatever object lived at
+        // this path (`op.write` above wrote a fresh empty
+        // object), so the generation we may have recorded for
+        // the previous occupant is gone. Drop it — a stale ETag
+        // would make the later `unlink` of *this* file report a
+        // bogus conflict.
+        self.clear_inode_etag(&full_path);
         // Issue #51: mint a fresh fh from NEXT_HANDLE
         // instead of using `ino` as the key into the
         // shared `handles` DashMap. `open()` uses
@@ -7399,6 +7685,10 @@ impl CoreFilesystem for MntrsFs {
         let (kind, size, mtime) = (FileType::RegularFile, 0u64, Some(SystemTime::now()));
         let now = SystemTime::now();
         let ino = self.alloc_ino_with_mtime(&full_path, kind, size, mtime.unwrap_or(now));
+        // Issue #724: `create_excl` wrote a fresh object at this
+        // path — the previously recorded generation (if any) is
+        // gone. See `create` for the rationale.
+        self.clear_inode_etag(&full_path);
         let fh = NEXT_HANDLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let cpath = crate::write_buffer_path(&self.cache_dir, &full_path);
         if let Some(parent) = cpath.parent() {
@@ -7834,6 +8124,87 @@ impl CoreFilesystem for MntrsFs {
         // buffer must be dropped here. The worker that would
         // normally free it after the upload is the very task we
         // just cancelled.
+        // ---- Issue #724: conditional (compare-and-swap) delete ----
+        //
+        // When the backend advertises opendal's conditional delete
+        // and we recorded the object generation the caller
+        // observed, the delete becomes a compare-and-swap: only
+        // that exact generation may be removed.
+        //
+        // Two mechanisms, in this order:
+        //
+        //   1. Client-side compare. We HEAD the object and
+        //      compare its ETag against the recorded one. A
+        //      mismatch means the object was replaced since the
+        //      caller saw it → conflict, and nothing is deleted.
+        //      This check works against every S3-compatible
+        //      backend, including the ones that ignore `If-Match`
+        //      on `DeleteObject` (MinIO ≤ RELEASE.2025-09, Ceph
+        //      RGW).
+        //
+        //   2. Server-side compare. The DELETE carries
+        //      `If-Match: <recorded etag>`, so the backend itself
+        //      rejects a delete of a generation we didn't observe.
+        //      This closes the window between our HEAD and the
+        //      DELETE — on the servers that honour the header
+        //      (AWS S3, the SILO fork the CI runs).
+        //
+        // If the object is already gone the delete stays
+        // idempotent (same outcome as today). If we never
+        // observed a generation (no ETag recorded) or the
+        // backend can't do a conditional delete, the plain
+        // delete runs exactly as before.
+        //
+        // The probe runs BEFORE the pending-writeback release
+        // below so a conflict leaves the mount state untouched —
+        // the file stays fully visible and the user can retry.
+        let mut cas_etag: Option<std::sync::Arc<str>> = None;
+        if self.supports_cas_delete()
+            && let Some(recorded) = self.inode_etag(&full_path)
+        {
+            match crate::rt().block_on(self.backend_etag(&full_path)) {
+                BackendEtag::Present(current) => {
+                    if current.as_ref() != recorded.as_ref() {
+                        // The object was replaced since we observed
+                        // it. Refuse to delete: the new generation
+                        // is not the one the caller asked about.
+                        tracing::warn!(
+                            path = %full_path,
+                            recorded_etag = %recorded,
+                            current_etag = %current,
+                            "unlink: object changed since it was observed; \
+                             refusing to delete the new generation (issue #724)"
+                        );
+                        // Drop the recorded ETag so the retry does
+                        // not conflict again — the user has been
+                        // told the object moved on, and a retry
+                        // means "delete whatever is there now".
+                        self.clear_inode_etag(&full_path);
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            format!(
+                                "unlink: {full_path} changed since it was observed \
+                                 (etag {recorded} → {current}); retry to delete the \
+                                 current version"
+                            ),
+                        ));
+                    }
+                    cas_etag = Some(recorded);
+                }
+                BackendEtag::Gone => {
+                    // The object is already gone — the delete is a
+                    // no-op either way. Keep the plain path so
+                    // the idempotent handling stays in one place.
+                }
+                BackendEtag::NoEtag | BackendEtag::Unknown => {
+                    // The backend can't tell us the current
+                    // generation (no ETag reported, or the probe
+                    // failed). Fall back to today's behaviour
+                    // rather than inventing a conflict.
+                }
+            }
+        }
+
         let was_dirty = self.writeback_pending.remove(full_path.as_str()).is_some();
         self.off_mode_buffers.remove(full_path.as_str());
         if was_dirty {
@@ -7847,7 +8218,48 @@ impl CoreFilesystem for MntrsFs {
             );
         }
         let _t1 = std::time::Instant::now();
-        let delete_result = if let Some(rx) = self.enqueue_backend_delete(&full_path) {
+        let delete_result = if let Some(etag) = cas_etag.as_deref() {
+            // Issue #724: the conditional delete is a *single*
+            // DELETE — it must not go through the batched
+            // deleter, because opendal's `BatchDeleter` drops the
+            // `if_match` condition as soon as a batch holds more
+            // than one key (DeleteObjects has no per-key
+            // condition). Batching here would silently delete the
+            // new generation — exactly what this feature exists
+            // to prevent.
+            match crate::rt().block_on(self.conditional_delete(&full_path, etag)) {
+                CasDelete::Deleted => Ok(()),
+                CasDelete::Conflict => {
+                    // The object changed between our HEAD and the
+                    // DELETE — the server-side `If-Match` caught
+                    // it. Same outcome as the client-side conflict
+                    // above: refuse, keep the file, tell the user
+                    // to retry.
+                    tracing::warn!(
+                        path = %full_path,
+                        etag = %etag,
+                        "unlink: conditional delete rejected by the backend \
+                         (object changed mid-delete); refusing to delete the \
+                         new generation (issue #724)"
+                    );
+                    self.clear_inode_etag(&full_path);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        format!(
+                            "unlink: {full_path} changed while it was being deleted; \
+                             retry to delete the current version"
+                        ),
+                    ));
+                }
+                CasDelete::Unsupported => {
+                    // The backend turned out not to support the
+                    // conditional delete after all — fall back to
+                    // the plain delete.
+                    self.plain_delete(&full_path)
+                }
+                CasDelete::Failed(e) => Err(e),
+            }
+        } else if let Some(rx) = self.enqueue_backend_delete(&full_path) {
             // Write-behind: insert tombstone, drop receiver,
             // don't await. On a future successful batcher
             // response the tombstone is removed (TODO: wire
@@ -7928,6 +8340,11 @@ impl CoreFilesystem for MntrsFs {
         if let Some(ino) = self.find_ino_by_path(&full_path) {
             self.inodes.remove(&ino);
         }
+        // Issue #724: the object is gone — drop the recorded
+        // generation so a later create at this path starts from a
+        // clean slate (the inode removal above usually takes it
+        // with it; this makes the invariant explicit).
+        self.clear_inode_etag(&full_path);
         // Stat phase 2: drop the reverse map entry too,
         // so a recreate at the same path doesn't see a
         // stale ino. find_ino_by_path above already
@@ -8624,6 +9041,11 @@ impl CoreFilesystem for MntrsFs {
             FileType::Symlink,
             target.as_os_str().len() as u64,
         );
+        // Issue #724: the Win32 create path writes a 0-byte
+        // placeholder object at this path (see the unlink
+        // symlink branch), so any generation recorded for the
+        // previous occupant is stale.
+        self.clear_inode_etag(&full_path);
         tracing::debug!(
             path = %full_path,
             target = %target.display(),
@@ -9290,6 +9712,16 @@ impl MntrsFs {
     /// `rename_paths` accepts them directly from the adapter
     /// (WinFSP's callback already provides them).
     fn do_rename(&self, src: String, dst: String) -> std::io::Result<()> {
+        // Issue #724: a rename moves the source object and puts
+        // a *new* object at the destination. Both recorded
+        // generations are therefore stale — drop them before the
+        // backend rename so a later `unlink` of either path
+        // doesn't compare against a generation that no longer
+        // exists. Clearing is the conservative direction: a
+        // missing ETag means "delete unconditionally", never a
+        // spurious conflict.
+        self.clear_inode_etag(&src);
+        self.clear_inode_etag(&dst);
         let op = self.op.clone();
         let src_clone = src.clone();
         let dst_clone = dst.clone();
