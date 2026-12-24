@@ -767,6 +767,9 @@ csi_e2e_run_sanity_phase() {
         fail "  csi-sanity failed (exit ${rc})" 2
     fi
     if ! csi_sanity_assert_report "${workdir}/report.xml"; then
+        fail "  csi-sanity wrote no report — it did not run" 2
+    fi
+    if ! csi_sanity_assert_ran "${workdir}/sanity.log"; then
         fail "  csi-sanity did not cover the RPCs it claims to" 2
     fi
     pass "  csi-sanity passed (focus: ${CSI_SANITY_FOCUS})"

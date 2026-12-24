@@ -47,12 +47,14 @@ err() { printf '\033[1;31m[FAIL]\033[0m %s\n' "$*" >&2; ERRORS=$((ERRORS + 1)); 
 ok()  { printf '\033[1;32m[ OK ]\033[0m %s\n' "$*"; }
 
 # The driver scripts are the e2e backends. Two harnesses live in this
-# directory too — the lint itself and the failure-path behaviour test —
-# and they are not drivers: they have no fail()/cleanup() contract.
+# directory too — the lint itself, the failure-path behaviour test and
+# the csi-sanity assertion test — and they are not drivers: they have
+# no fail()/cleanup() contract.
 # A new harness added here has to be excluded as well (the lint will
 # fail loudly until it is).
 mapfile -t SCRIPTS < <(find "${SCRIPT_DIR}" -maxdepth 1 -name '*.sh' \
-    ! -name 'lint-*.sh' ! -name 'failure-path-test.sh' | sort)
+    ! -name 'lint-*.sh' ! -name 'failure-path-test.sh' \
+    ! -name 'csi-sanity-assert-test.sh' | sort)
 
 if [[ "${#SCRIPTS[@]}" -eq 0 ]]; then
     err "no e2e scripts found in ${SCRIPT_DIR}"
@@ -405,15 +407,38 @@ else
         fi
     fi
 
-    # I22 — the phase must check the suite's own report. A focus regex
-    # that matches nothing (a renamed spec, a typo) still exits 0 —
-    # the same false-green shape issue #738 was about, one level down.
+    # I22 — the phase must check what the suite actually did. A focus
+    # regex that matches nothing (a renamed spec, a typo) still exits 0
+    # — the same false-green shape issue #738 was about, one level
+    # down.
     if grep -q 'ginkgo.junit-report' "${SANITY_HELPER}" \
         && grep -q 'CSI_SANITY_MIN_SPECS' "${SANITY_HELPER}" \
         && grep -q 'CSI_SANITY_EXPECTED_RPCS' "${SANITY_HELPER}"; then
-        ok "csi-sanity-assert.sh: the phase checks the suite's own report"
+        ok "csi-sanity-assert.sh: the phase checks what the suite did"
     else
-        err "csi-sanity-assert.sh: the phase does not check the suite's report — a focus regex that matches nothing would still pass"
+        err "csi-sanity-assert.sh: the phase does not check what the suite did — a focus regex that matches nothing would still pass"
+    fi
+
+    # I27 — the assertion has to look at the specs that *ran*. The
+    # JUnit report lists every spec, the skipped ones included, so
+    # counting its entries says nothing about what ran: a focus regex
+    # that matches nothing would leave the phase green and testing
+    # nothing.
+    if grep -q 'csi_sanity_ran_specs()' "${SANITY_HELPER}" \
+        && grep -q 'csi_sanity_assert_ran()' "${SANITY_HELPER}" \
+        && grep -q 'csi_sanity_assert_ran' "${CORE}"; then
+        ok "csi-sanity-assert.sh: the phase asserts on the specs that ran"
+    else
+        err "csi-sanity-assert.sh: the phase does not assert on the specs that ran — a focus regex that matches nothing would still pass"
+    fi
+
+    # I28 — the suite's output has to be kept: it is what tells the
+    # specs that ran from the ones the suite skipped.
+    if grep -q 'sanity.log' "${SANITY_HELPER}" \
+        && grep -q 'sanity.log' "${CORE}"; then
+        ok "csi-sanity-assert.sh: the suite's output is captured for the assertion"
+    else
+        err "csi-sanity-assert.sh: the suite's output is not captured — the phase cannot tell what ran from it"
     fi
 
     # I25 — the socket lookup has to run as root. The kubelet's plugin
@@ -457,6 +482,16 @@ if [[ -n "${suite_version}" && -f "${SANITY_HELPER}" ]] && grep -q "${suite_vers
     ok "csi-e2e.yml: the suite version (${suite_version}) is the one the skip list describes"
 else
     err "csi-e2e.yml: the suite version (${suite_version:-unknown}) is not the one tests/e2e/common/csi-sanity-assert.sh describes"
+fi
+
+# I29 — the csi-sanity assertion has to be tested, and the test has to
+# run in CI. An assertion nobody runs is an assertion nobody checks.
+SANITY_ASSERT_TEST="${REPO_ROOT}/tests/e2e/csi/csi-sanity-assert-test.sh"
+if [[ -f "${SANITY_ASSERT_TEST}" ]] \
+    && grep -q 'csi-sanity-assert-test.sh' "${CI_YML}"; then
+    ok "csi-sanity-assert-test.sh: the assertion's test exists and runs in CI"
+else
+    err "csi-sanity-assert-test.sh: the assertion's test is missing or does not run in CI"
 fi
 
 printf '=== %d error(s) ===\n' "${ERRORS}"

@@ -38,6 +38,12 @@
 # resolved storage URL, so the suite talks to the backend this job is
 # about (see csi_sanity_write_params).
 #
+# The phase does not take the suite's word for it: it reads the
+# suite's own output back and checks that the specs it claims to cover
+# really ran (see csi_sanity_assert_ran). A conformance suite that ran
+# nothing is green, and green is what a phase that tests nothing looks
+# like.
+#
 # The suite is skipped when CSI_SANITY_BIN is not set — a local run
 # without the binary cannot run it. The CI side is pinned by the lint
 # (tests/e2e/csi/lint-failure-paths.sh): every backend job has to
@@ -102,17 +108,21 @@ CSI_SANITY_FOCUS='ControllerGetCapabilities|CreateVolume|DeleteVolume|NodeGetCap
 # version the CI workflow pins.
 CSI_SANITY_SKIP='CreateVolume.*should fail when no name is provided|CreateVolume.*should fail when no volume capabilities are provided|CreateVolume.*should fail when requesting to create a volume with already existing name and different capacity|DeleteVolume.*should fail when no volume id is provided'
 
-# The number of specs the focused set contains on csi-test v5.6.0: 22
-# in total — 12 that pass, 6 the suite skips itself (the capability-
-# gated source-snapshot / source-volume / attribute-class specs) and
-# 4 the list above skips. The phase asserts that the suite really ran
-# that many — a focus regex that matches nothing would otherwise be a
-# silent, green no-op.
+# How many specs the focused set runs on csi-test v5.6.0.
+#
+# The focus regex selects 20 of the suite's 103 specs ("Will run 20 of
+# 103 specs"); of those 12 run, 1 is pending and 7 the suite skips
+# itself (the capability-gated source-snapshot / source-volume /
+# attribute-class specs). The phase asserts that the suite really *ran*
+# at least CSI_SANITY_MIN_SPECS of them: a focus regex that matches
+# nothing leaves ginkgo with nothing to do, and it exits 0 when it
+# runs no spec at all. That is the same false-green shape issue #738
+# was about, one level down.
 CSI_SANITY_MIN_SPECS=10
 
-# The RPCs that must show up in the suite's report. If the focus
-# regex ever stops matching one of them, the phase would quietly test
-# less than it claims to.
+# The RPCs the suite has to have *run* — not merely to know about. If
+# the focus regex ever stops matching one of them (a renamed spec), the
+# phase would quietly test less than it claims to.
 CSI_SANITY_EXPECTED_RPCS='ControllerGetCapabilities CreateVolume DeleteVolume NodeGetCapabilities NodeGetInfo'
 
 # ---------- the parameters ----------
@@ -305,12 +315,17 @@ csi_sanity_dump_socket_search() {
 # The workdir has to be fresh: the suite creates the mount and the
 # staging directory itself and *fails* if they already exist.
 #
-# The suite's output goes to stderr; the JUnit report is written to
-# $3/report.xml. Returns the suite's exit code.
+# The suite's output goes to stderr (that is where the CI log wants
+# it) and to $3/sanity.log — the phase's assertion reads the file back
+# to tell the specs that ran from the ones the suite skipped. The
+# JUnit report is written to $3/report.xml.
+#
+# Returns the suite's exit code.
 csi_sanity_run() {
     local socket="$1" params="$2" workdir="$3"
     local socket_path="${socket#unix://}"
     local -a cmd
+    local rc=0
 
     cmd=("${CSI_SANITY_BIN}")
     if [[ "$(id -u)" != "0" ]] && [[ ! -w "${socket_path}" ]]; then
@@ -328,6 +343,8 @@ csi_sanity_run() {
         cmd=(sudo -n "${CSI_SANITY_BIN}")
     fi
 
+    # The redirect happens in this shell, so the log file belongs to
+    # the e2e user even when the suite itself runs as root.
     "${cmd[@]}" \
         --csi.endpoint="${socket}" \
         --csi.testvolumeparameters="${params}" \
@@ -336,37 +353,109 @@ csi_sanity_run() {
         --ginkgo.focus="${CSI_SANITY_FOCUS}" \
         --ginkgo.skip="${CSI_SANITY_SKIP}" \
         --ginkgo.junit-report="${workdir}/report.xml" \
-        --ginkgo.v 2>&1
+        --ginkgo.v > "${workdir}/sanity.log" 2>&1 || rc=$?
+
+    cat "${workdir}/sanity.log" >&2
+
+    return "${rc}"
 }
 
-# Assert that the suite really covered the RPCs it claims to.
+# Print the specs the suite actually ran.
 #
-# $1 = the JUnit report
+# $1 = the suite's output
 #
-# A focus regex that matches nothing (a renamed spec, a typo) makes
-# the suite pass without testing anything — the same false-green shape
-# issue #738 was about. The report is checked for the expected specs.
-csi_sanity_assert_report() {
-    local report="$1" rpc count
+# ginkgo's verbose output prints one block per spec, separated by a
+# line of dashes: the spec's text, the source location, the STEP lines
+# and then either a "• [N seconds]" bullet — the spec ran — or an
+# "S [SKIPPED] [N seconds]" marker, which the suite prints for the
+# specs it skips itself. The bullet is what tells the two apart.
+#
+# The JUnit report cannot answer this: ginkgo writes *every* spec into
+# it, the skipped ones included, so its entries say nothing about what
+# ran.
+#
+# Prints the text of every spec that ran, one per line.
+csi_sanity_ran_specs() {
+    local log="$1"
 
-    if [[ ! -s "${report}" ]]; then
-        _csi_sanity_log "  the suite wrote no JUnit report — it did not run"
+    awk '
+        BEGIN { state = 0; spec = "" }
+        {
+            # ginkgo colours its output; the markers below are plain.
+            gsub(/\033\[[0-9;]*m/, "")
+            if ($0 ~ /^-+[[:space:]]*$/) { state = 1; spec = ""; next }
+            if (state == 0) { next }
+            if (state == 1) {
+                if ($0 ~ /^[[:space:]]*$/) { next }
+                spec = $0
+                state = 2
+                next
+            }
+            if ($0 ~ /^[[:space:]]*•[[:space:]]\[/) { print spec; state = 0 }
+        }
+    ' "${log}"
+}
+
+# Assert that the suite really ran the specs the phase claims to cover.
+#
+# $1 = the suite's output
+#
+# Two things have to hold:
+#
+#   * the suite ran enough specs. A focus regex that matches nothing
+#     (a renamed spec, a typo) leaves ginkgo with nothing to do, and it
+#     exits 0 when it runs no spec at all — the same false-green shape
+#     issue #738 was about, one level down.
+#   * the specs it ran include the RPCs the phase is about. One
+#     renamed spec would otherwise cost one RPC its coverage without
+#     the phase noticing.
+csi_sanity_assert_ran() {
+    local log="$1" names ran rpc
+
+    if [[ ! -s "${log}" ]]; then
+        _csi_sanity_log "  the suite wrote no output — it did not run"
+        return 1
+    fi
+
+    names="$(csi_sanity_ran_specs "${log}")"
+    ran="$(grep -c . <<< "${names}" || true)"
+
+    if [[ "${ran}" -lt "${CSI_SANITY_MIN_SPECS}" ]]; then
+        _csi_sanity_log "  the suite ran only ${ran} spec(s), expected at least ${CSI_SANITY_MIN_SPECS}"
         return 1
     fi
 
     for rpc in ${CSI_SANITY_EXPECTED_RPCS}; do
-        if ! grep -q "${rpc}" "${report}"; then
+        # The name has to stand on its own: "ControllerGetCapabilities"
+        # is a substring of the group controller's similarly named
+        # spec, and that one never runs.
+        if ! grep -qE "(^|[^[:alnum:]])${rpc}([^[:alnum:]]|$)" <<< "${names}"; then
             _csi_sanity_log "  the suite did not run the ${rpc} spec — the focus regex no longer matches it"
             return 1
         fi
     done
 
-    count="$(grep -c '<testcase' "${report}" 2>/dev/null || true)"
-    count="${count:-0}"
-    if [[ "${count}" -lt "${CSI_SANITY_MIN_SPECS}" ]]; then
-        _csi_sanity_log "  the suite ran only ${count} spec(s), expected at least ${CSI_SANITY_MIN_SPECS}"
+    _csi_sanity_log "  the suite ran ${ran} specs"
+    return 0
+}
+
+# Assert that the suite wrote its JUnit report.
+#
+# $1 = the JUnit report
+#
+# The report is what the CI artifacts and the test dashboards read; a
+# suite that ran without writing one (a misspelled flag, a driver that
+# died early) leaves nothing behind.
+#
+# What the report *contains* is not checked here: ginkgo writes every
+# spec into it, the skipped ones included, so its entries say nothing
+# about what ran — csi_sanity_assert_ran answers that.
+csi_sanity_assert_report() {
+    local report="$1"
+
+    if [[ ! -s "${report}" ]]; then
+        _csi_sanity_log "  the suite wrote no JUnit report — it did not run"
         return 1
     fi
-    _csi_sanity_log "  the suite ran ${count} specs"
     return 0
 }

@@ -364,6 +364,11 @@ jobs:
   #
   # No cluster, no k3s, no backend: the lint greps the scripts and the
   # behaviour test runs their helpers/cleanup with a stubbed kubectl.
+  #
+  # The csi-sanity phase's assertion (issue #739) is checked the same
+  # way: it reads the suite's output and tells the specs that ran from
+  # the ones the suite skipped, so a phase that ran nothing would not
+  # pass.
   csi-e2e-lint:
     name: csi-e2e failure-path lint
     runs-on: ubuntu-latest
@@ -375,3 +380,6 @@ jobs:
 
       - name: Test the CSI e2e failure paths
         run: bash tests/e2e/csi/failure-path-test.sh
+
+      - name: Test the csi-sanity phase assertion
+        run: bash tests/e2e/csi/csi-sanity-assert-test.sh
