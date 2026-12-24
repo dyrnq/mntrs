@@ -441,6 +441,26 @@ impl controller_server::Controller for ControllerService {
         request: Request<CreateVolumeRequest>,
     ) -> Result<Response<CreateVolumeResponse>, Status> {
         let req = request.into_inner();
+
+        // Issue #771: the CSI spec marks `name` and
+        // `volume_capabilities` REQUIRED and asks for INVALID_ARGUMENT
+        // when they are missing. The driver used to accept both — an
+        // empty name became a `memory://` volume and an empty
+        // capability list was never looked at. csi-sanity has the two
+        // matching specs; they were skipped because of this.
+        //
+        // The checks come before the destructure below: it moves
+        // `capacity_range` and `parameters` out of `req`, so the
+        // capability check has to read `req` first.
+        if req.name.is_empty() {
+            return Err(Status::invalid_argument("name must not be empty"));
+        }
+        if req.volume_capabilities.is_empty() {
+            return Err(Status::invalid_argument(
+                "volume_capabilities must be provided",
+            ));
+        }
+
         let name = req.name;
         let capacity = req.capacity_range.map(|r| r.required_bytes).unwrap_or(0);
         let params = req.parameters;
@@ -501,6 +521,15 @@ impl controller_server::Controller for ControllerService {
         request: Request<DeleteVolumeRequest>,
     ) -> Result<Response<DeleteVolumeResponse>, Status> {
         let volume_id = request.into_inner().volume_id;
+
+        // Issue #771: `volume_id` is REQUIRED. DeleteVolume is a no-op
+        // by design (it never deletes the bucket), but that is not a
+        // reason to accept an empty id — the spec asks for
+        // INVALID_ARGUMENT, and csi-sanity says so.
+        if volume_id.is_empty() {
+            return Err(Status::invalid_argument("volume_id must not be empty"));
+        }
+
         let storage_url = decode_volume_id(&volume_id);
         tracing::info!(volume_id, storage=%storage_url, "delete_volume — S3 bucket/prefix not deleted (safe by default)");
         // Never delete the actual S3 bucket — only remove CSI metadata
@@ -542,6 +571,23 @@ impl controller_server::Controller for ControllerService {
         let req = request.into_inner();
         let volume_id = req.volume_id;
         let node_id = req.node_id;
+
+        // Issue #771: `volume_id`, `node_id` and `volume_capability`
+        // are REQUIRED. The checks come before the bookkeeping write
+        // below: a rejected publish must not leave a (volume, node)
+        // pair in the map.
+        if volume_id.is_empty() {
+            return Err(Status::invalid_argument("volume_id must not be empty"));
+        }
+        if node_id.is_empty() {
+            return Err(Status::invalid_argument("node_id must not be empty"));
+        }
+        if req.volume_capability.is_none() {
+            return Err(Status::invalid_argument(
+                "volume_capability must be provided",
+            ));
+        }
+
         // Lightweight bookkeeping: log + record
         // the (volume, node) pair. A subsequent
         // ControllerGetVolume would expose this
@@ -570,6 +616,17 @@ impl controller_server::Controller for ControllerService {
         let req = request.into_inner();
         let volume_id = req.volume_id;
         let node_id = req.node_id;
+
+        // Issue #771: `volume_id` and `node_id` are REQUIRED. The
+        // checks come before the map update below, so a rejected
+        // unpublish does not touch the bookkeeping.
+        if volume_id.is_empty() {
+            return Err(Status::invalid_argument("volume_id must not be empty"));
+        }
+        if node_id.is_empty() {
+            return Err(Status::invalid_argument("node_id must not be empty"));
+        }
+
         tracing::info!(volume_id, node_id, "controller_unpublish_volume");
         CONTROLLER_PUBLISHES
             .lock()
@@ -874,6 +931,14 @@ impl node_server::Node for NodeService {
                 "staging_target_path must not be empty",
             ));
         }
+        // Issue #771: `volume_capability` is REQUIRED too. The driver
+        // does not act on the capability's contents yet, but the spec
+        // asks for INVALID_ARGUMENT when it is missing.
+        if req.volume_capability.is_none() {
+            return Err(Status::invalid_argument(
+                "volume_capability must be provided",
+            ));
+        }
 
         // Already mounted? Only if it is the same volume.
         //
@@ -1011,6 +1076,16 @@ impl node_server::Node for NodeService {
                 "staging_target_path must not be empty",
             ));
         }
+        // Issue #771: `volume_id` is REQUIRED — and the check is not
+        // cosmetic. The cache cleanup further down builds its path as
+        // `{cache_base}/{volume_id}`; an empty id made that
+        // `{cache_base}/` and `remove_dir_all` deleted the whole cache
+        // root of the node plugin, every other volume's cache
+        // included. The spec asks for INVALID_ARGUMENT, so the request
+        // never reaches the filesystem.
+        if volume_id.is_empty() {
+            return Err(Status::invalid_argument("volume_id must not be empty"));
+        }
 
         if is_mountpoint(&staging_path) {
             tracing::info!(staging=%staging_path, "unstaging FUSE mount");
@@ -1050,6 +1125,11 @@ impl node_server::Node for NodeService {
         // Failures are debug-logged: missing dir is
         // normal (mount may have never been staged
         // here, or already cleaned by a prior crash).
+        //
+        // `volume_id` is known to be non-empty here: the handler
+        // rejects an empty id before it gets here (issue #771). A
+        // volume id that is non-empty but contains a path separator
+        // is a different matter — see issue #773.
         if let Some(cache_base) = std::env::var("MNTRS_CACHE_DIR").ok() {
             let vol_cache = format!("{}/{}", cache_base, volume_id);
             match std::fs::remove_dir_all(&vol_cache) {
@@ -1308,6 +1388,18 @@ impl node_server::Node for NodeService {
     ) -> Result<Response<NodeGetVolumeStatsResponse>, Status> {
         let req = request.into_inner();
         let target_path = req.volume_path;
+
+        // Issue #771: `volume_id` and `volume_path` are REQUIRED. The
+        // checks come before the statvfs below: an empty path used to
+        // reach it and come back as a confusing `internal` error
+        // ("statvfs(): ...") instead of the INVALID_ARGUMENT the spec
+        // asks for.
+        if req.volume_id.is_empty() {
+            return Err(Status::invalid_argument("volume_id must not be empty"));
+        }
+        if target_path.is_empty() {
+            return Err(Status::invalid_argument("volume_path must not be empty"));
+        }
 
         // Bug 14: pre-fix this returned
         // std::fs::metadata(target_path).len() as both
@@ -1787,6 +1879,25 @@ mod tests {
     // stayed green while the feature did not exist at all.
     // ============================================================
 
+    /// A minimal, valid volume capability.
+    ///
+    /// The driver does not act on the capability's contents, but the
+    /// CSI spec marks the field REQUIRED (issue #771), so every
+    /// request that reaches a handler has to carry one.
+    fn test_capability() -> super::csi::VolumeCapability {
+        use super::csi::volume_capability::{AccessMode, AccessType, MountVolume};
+        super::csi::VolumeCapability {
+            access_type: Some(AccessType::Mount(MountVolume {
+                fs_type: "ext4".to_string(),
+                mount_flags: Vec::new(),
+                volume_mount_group: String::new(),
+            })),
+            access_mode: Some(AccessMode {
+                mode: super::csi::volume_capability::access_mode::Mode::SingleNodeWriter as i32,
+            }),
+        }
+    }
+
     /// Run the real `create_volume` handler and return
     /// `(volume_id, volume_context)`.
     async fn create_volume(params: &[(&str, &str)]) -> (String, HashMap<String, String>) {
@@ -1800,6 +1911,10 @@ mod tests {
         }
         let req = tonic::Request::new(CreateVolumeRequest {
             name: "pvc-123".to_string(),
+            // Issue #771: `volume_capabilities` is REQUIRED, so the
+            // request has to carry one — the driver rejects the
+            // request otherwise.
+            volume_capabilities: vec![test_capability()],
             parameters: p,
             ..Default::default()
         });
@@ -2040,6 +2155,47 @@ mod tests {
             !volume_id.contains("memory"),
             "storage-url must not fall back to memory://, got {volume_id}"
         );
+    }
+
+    #[tokio::test]
+    async fn create_volume_rejects_an_empty_name() {
+        // Issue #771: `name` is REQUIRED. An empty name used to be
+        // accepted and produced a `memory://` volume with an empty
+        // name — csi-sanity's "CreateVolume should fail when no name
+        // is provided" was skipped because of it.
+        use super::csi::controller_server::Controller;
+        use super::csi::CreateVolumeRequest;
+        use super::ControllerService;
+
+        let status = ControllerService
+            .create_volume(tonic::Request::new(CreateVolumeRequest {
+                name: String::new(),
+                volume_capabilities: vec![test_capability()],
+                ..Default::default()
+            }))
+            .await
+            .expect_err("an empty name must be rejected");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.message(), "name must not be empty");
+    }
+
+    #[tokio::test]
+    async fn create_volume_rejects_a_request_without_capabilities() {
+        // Issue #771: `volume_capabilities` is REQUIRED. The driver
+        // never looked at the list, so an empty one was accepted.
+        use super::csi::controller_server::Controller;
+        use super::csi::CreateVolumeRequest;
+        use super::ControllerService;
+
+        let status = ControllerService
+            .create_volume(tonic::Request::new(CreateVolumeRequest {
+                name: "pvc-123".to_string(),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("a request without capabilities must be rejected");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.message(), "volume_capabilities must be provided");
     }
 
     #[tokio::test]

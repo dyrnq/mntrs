@@ -49,6 +49,30 @@
 //! Every one of the 26 registered RPCs is called at least once, and
 //! every response body is asserted.
 //!
+//! # Required fields (issue #771)
+//!
+//! The CSI spec marks a set of request fields REQUIRED and asks for
+//! `INVALID_ARGUMENT` when they are missing. The driver used to accept
+//! every one of them, and three csi-sanity specs had to be skipped
+//! because of it. The rejection of each of those fields is pinned
+//! here — the error code *and* the exact message — so a regression
+//! that made the driver accept them again turns this file red.
+//!
+//! | RPC | REQUIRED fields it rejects |
+//! |---|---|
+//! | `CreateVolume` | `name`, `volume_capabilities` |
+//! | `DeleteVolume` | `volume_id` |
+//! | `ControllerPublishVolume` | `volume_id`, `node_id`, `volume_capability` |
+//! | `ControllerUnpublishVolume` | `volume_id`, `node_id` |
+//! | `NodeStageVolume` | `volume_capability` |
+//! | `NodeUnstageVolume` | `volume_id` |
+//! | `NodeGetVolumeStats` | `volume_id`, `volume_path` |
+//!
+//! The other REQUIRED fields of the implemented RPCs were already
+//! rejected before issue #771 (`NodeStageVolume`'s `volume_id` and
+//! `staging_target_path`, `NodePublishVolume`'s four, `NodeUnpublishVolume`'s
+//! two) — their tests are the ones that were already here.
+//!
 //! # What it needs
 //!
 //! * `cargo build --package mntrs-csi` — the driver binary, spawned
@@ -481,6 +505,44 @@ async fn create_volume_falls_back_to_the_memory_backend_without_a_storage_parame
 }
 
 #[tokio::test]
+async fn create_volume_rejects_an_empty_name() {
+    let server = start_csi_server();
+    let mut client = ControllerClient::new(channel(server.socket()).await);
+
+    // Issue #771: the CSI spec marks `name` REQUIRED and asks for
+    // INVALID_ARGUMENT when it is missing. The driver used to accept
+    // it and hand out a `memory://` volume with an empty name.
+    let status = client
+        .create_volume(CreateVolumeRequest {
+            name: String::new(),
+            volume_capabilities: vec![capability()],
+            ..Default::default()
+        })
+        .await
+        .expect_err("an empty name must be rejected");
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    assert_eq!(status.message(), "name must not be empty");
+}
+
+#[tokio::test]
+async fn create_volume_rejects_a_request_without_capabilities() {
+    let server = start_csi_server();
+    let mut client = ControllerClient::new(channel(server.socket()).await);
+
+    // Issue #771: `volume_capabilities` is REQUIRED too. The driver
+    // never read the list, so an empty one was accepted.
+    let status = client
+        .create_volume(CreateVolumeRequest {
+            name: "pvc-no-capability".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("a request without capabilities must be rejected");
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    assert_eq!(status.message(), "volume_capabilities must be provided");
+}
+
+#[tokio::test]
 async fn delete_volume_is_accepted_for_any_volume_id() {
     let server = start_csi_server();
     let mut client = ControllerClient::new(channel(server.socket()).await);
@@ -503,6 +565,26 @@ async fn delete_volume_is_accepted_for_any_volume_id() {
     // DeleteVolumeResponse carries no fields: the success *is* the
     // assertion.
     let _ = response.into_inner();
+}
+
+#[tokio::test]
+async fn delete_volume_rejects_an_empty_volume_id() {
+    let server = start_csi_server();
+    let mut client = ControllerClient::new(channel(server.socket()).await);
+
+    // Issue #771: `volume_id` is REQUIRED. DeleteVolume is a no-op by
+    // design — but that is not a reason to accept an empty id: the
+    // spec asks for INVALID_ARGUMENT, and an empty id used to reach
+    // `decode_volume_id` and produce a meaningless volume.
+    let status = client
+        .delete_volume(DeleteVolumeRequest {
+            volume_id: String::new(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("an empty volume id must be rejected");
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    assert_eq!(status.message(), "volume_id must not be empty");
 }
 
 #[tokio::test]
@@ -536,6 +618,81 @@ async fn controller_publish_and_unpublish_volume_succeed() {
         })
         .await
         .expect("ControllerUnpublishVolume must succeed");
+}
+
+#[tokio::test]
+async fn controller_publish_volume_rejects_empty_identifiers() {
+    let server = start_csi_server();
+    let mut client = ControllerClient::new(channel(server.socket()).await);
+
+    // Issue #771: `volume_id`, `node_id` and `volume_capability` are
+    // all REQUIRED. The driver used to accept a request that left all
+    // three out and recorded the (volume, node) pair in its
+    // bookkeeping map anyway.
+    let base = ControllerPublishVolumeRequest {
+        volume_id: "s3_3a_2f_2ftest-bucket_2fdata".to_string(),
+        node_id: "test-node".to_string(),
+        volume_capability: Some(capability()),
+        ..Default::default()
+    };
+
+    let mut empty_id = base.clone();
+    empty_id.volume_id = String::new();
+    let status = client
+        .controller_publish_volume(empty_id)
+        .await
+        .expect_err("an empty volume id must be rejected");
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    assert_eq!(status.message(), "volume_id must not be empty");
+
+    let mut empty_node = base.clone();
+    empty_node.node_id = String::new();
+    let status = client
+        .controller_publish_volume(empty_node)
+        .await
+        .expect_err("an empty node id must be rejected");
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    assert_eq!(status.message(), "node_id must not be empty");
+
+    let mut no_capability = base.clone();
+    no_capability.volume_capability = None;
+    let status = client
+        .controller_publish_volume(no_capability)
+        .await
+        .expect_err("a missing volume capability must be rejected");
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    assert_eq!(status.message(), "volume_capability must be provided");
+}
+
+#[tokio::test]
+async fn controller_unpublish_volume_rejects_empty_identifiers() {
+    let server = start_csi_server();
+    let mut client = ControllerClient::new(channel(server.socket()).await);
+
+    // Issue #771: `volume_id` and `node_id` are REQUIRED here too.
+    let base = ControllerUnpublishVolumeRequest {
+        volume_id: "s3_3a_2f_2ftest-bucket_2fdata".to_string(),
+        node_id: "test-node".to_string(),
+        ..Default::default()
+    };
+
+    let mut empty_id = base.clone();
+    empty_id.volume_id = String::new();
+    let status = client
+        .controller_unpublish_volume(empty_id)
+        .await
+        .expect_err("an empty volume id must be rejected");
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    assert_eq!(status.message(), "volume_id must not be empty");
+
+    let mut empty_node = base.clone();
+    empty_node.node_id = String::new();
+    let status = client
+        .controller_unpublish_volume(empty_node)
+        .await
+        .expect_err("an empty node id must be rejected");
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    assert_eq!(status.message(), "node_id must not be empty");
 }
 
 #[tokio::test]
@@ -746,6 +903,26 @@ async fn node_stage_volume_rejects_a_volume_context_without_a_storage_key() {
 }
 
 #[tokio::test]
+async fn node_stage_volume_rejects_a_missing_capability() {
+    let server = start_csi_server();
+    let mut client = NodeClient::new(channel(server.socket()).await);
+
+    // Issue #771: `volume_capability` is REQUIRED. The driver does not
+    // act on the capability's contents yet, but the spec asks for
+    // INVALID_ARGUMENT when it is missing.
+    let status = client
+        .node_stage_volume(NodeStageVolumeRequest {
+            volume_id: "v".to_string(),
+            staging_target_path: "/tmp/never-used".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("a missing volume capability must be rejected");
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    assert_eq!(status.message(), "volume_capability must be provided");
+}
+
+#[tokio::test]
 async fn node_unstage_volume_is_idempotent() {
     let server = start_csi_server();
     let mut client = NodeClient::new(channel(server.socket()).await);
@@ -770,6 +947,28 @@ async fn node_unstage_volume_is_idempotent() {
         .expect_err("an empty staging path must be rejected");
     assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
     assert_eq!(status.message(), "staging_target_path must not be empty");
+}
+
+#[tokio::test]
+async fn node_unstage_volume_rejects_an_empty_volume_id() {
+    let server = start_csi_server();
+    let mut client = NodeClient::new(channel(server.socket()).await);
+
+    // Issue #771: `volume_id` is REQUIRED — and the check is not
+    // cosmetic. The unstage cleans up the cache directory the stage
+    // created, at `{MNTRS_CACHE_DIR}/{volume_id}`. An empty id made
+    // that `{MNTRS_CACHE_DIR}/` and the cleanup deleted the whole
+    // cache root of the node plugin, every other volume's cache
+    // included.
+    let status = client
+        .node_unstage_volume(NodeUnstageVolumeRequest {
+            volume_id: String::new(),
+            staging_target_path: "/tmp/never-staged".to_string(),
+        })
+        .await
+        .expect_err("an empty volume id must be rejected");
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    assert_eq!(status.message(), "volume_id must not be empty");
 }
 
 #[tokio::test]
@@ -933,6 +1132,41 @@ async fn node_get_volume_stats_reports_real_numbers() {
         .volume_condition
         .expect("the driver reports the volume condition");
     assert!(!condition.abnormal, "the volume must not be abnormal");
+}
+
+#[tokio::test]
+async fn node_get_volume_stats_rejects_empty_identifiers() {
+    let server = start_csi_server();
+    let mut client = NodeClient::new(channel(server.socket()).await);
+
+    // Issue #771: `volume_id` and `volume_path` are REQUIRED. An empty
+    // path used to reach the statvfs call and come back as a
+    // confusing `internal` error ("statvfs(): ...") instead of the
+    // INVALID_ARGUMENT the spec asks for.
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().to_string_lossy().to_string();
+
+    let status = client
+        .node_get_volume_stats(NodeGetVolumeStatsRequest {
+            volume_id: String::new(),
+            volume_path: path.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("an empty volume id must be rejected");
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    assert_eq!(status.message(), "volume_id must not be empty");
+
+    let status = client
+        .node_get_volume_stats(NodeGetVolumeStatsRequest {
+            volume_id: "v".to_string(),
+            volume_path: String::new(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("an empty volume path must be rejected");
+    assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+    assert_eq!(status.message(), "volume_path must not be empty");
 }
 
 #[tokio::test]
